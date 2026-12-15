@@ -1,11 +1,25 @@
 import AppKit
 import Carbon
 
-class GlobalHotkeyManager {
+class GlobalHotkeyManager: ObservableObject {
     static let shared = GlobalHotkeyManager()
-    
+
+    /// Why the search shortcut runs on the NSEvent fallback instead of a Carbon hot key. The
+    /// fallback only observes keystrokes, so the shortcut also reaches the frontmost app.
+    enum FallbackReason: Equatable {
+        /// No ⌘, ⌃ or ⌥: as a hot key it would swallow ordinary typing (Shift+E eats every "E").
+        case noPrimaryModifier
+        /// InstallEventHandler or RegisterEventHotKey returned this status.
+        case registrationFailed(OSStatus)
+    }
+
+    /// nil while the Carbon hot key holds the shortcut. Only written on the main thread.
+    @Published private(set) var fallbackReason: FallbackReason?
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyHandlerRef: EventHandlerRef?
     private var globalEventMonitor: Any?
     private var localEventMonitor: Any?
     private var hotkeyCheckTimer: Timer?
@@ -42,6 +56,13 @@ class GlobalHotkeyManager {
             }
         }
 
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+        }
+        if let handler = hotKeyHandlerRef {
+            RemoveEventHandler(handler)
+        }
+
         // Remove event monitors
         if let monitor = globalEventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -69,14 +90,8 @@ class GlobalHotkeyManager {
     }
     
     private func registerHotkey() {
-        // Remove existing monitors
-        if let monitor = globalEventMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
-        if let monitor = localEventMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
-        
+        unregisterHotkey()
+
         // Get custom shortcut from UserDefaults. Detect "not set" via object(forKey:) == nil rather
         // than keyCode == 0 — keyCode 0 is the letter A, so that sentinel made A unusable as a
         // custom shortcut key.
@@ -85,7 +100,16 @@ class GlobalHotkeyManager {
         let modifierValue = UserDefaults.standard.integer(forKey: "SearchShortcutModifiers")
         let finalModifiers = modifierValue == 0 ? [NSEvent.ModifierFlags.option, NSEvent.ModifierFlags.command] : NSEvent.ModifierFlags(rawValue: UInt(modifierValue))
 
-        // Set up global event monitor with custom shortcut
+        // A Carbon hot key swallows the keystroke. The NSEvent global monitor below only observes
+        // it, so the frontmost app still receives the key: a terminal that reports keys as CSI-u
+        // escape sequences hands Ctrl+Cmd+E to the shell, which prints stray text like `1;5u`.
+        fallbackReason = registerCarbonHotKey(keyCode: finalKeyCode, modifiers: finalModifiers)
+        if fallbackReason == nil {
+            return
+        }
+
+        // Fallback when macOS refuses the hot key or the combo would swallow plain typing.
+        // Settings warns about it through `fallbackReason`.
         globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if self?.matchesShortcut(event: event, keyCode: finalKeyCode, modifiers: finalModifiers) == true {
                 DispatchQueue.main.async {
@@ -105,6 +129,75 @@ class GlobalHotkeyManager {
         }
     }
     
+    /// Returns nil once the Carbon hot key is registered, otherwise why it was not.
+    private func registerCarbonHotKey(keyCode: Int, modifiers: NSEvent.ModifierFlags) -> FallbackReason? {
+        guard !modifiers.isDisjoint(with: [.command, .control, .option]) else { return .noPrimaryModifier }
+
+        if hotKeyHandlerRef == nil {
+            var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                          eventKind: UInt32(kEventHotKeyPressed))
+            let status = InstallEventHandler(GetApplicationEventTarget(),
+                                             GlobalHotkeyManager.hotKeyHandler,
+                                             1, &eventType, nil, &hotKeyHandlerRef)
+            guard status == noErr else {
+                print("[GlobalHotkeyManager] InstallEventHandler failed: \(status)")
+                hotKeyHandlerRef = nil
+                return .registrationFailed(status)
+            }
+        }
+
+        var carbonModifiers: UInt32 = 0
+        if modifiers.contains(.command) { carbonModifiers |= UInt32(cmdKey) }
+        if modifiers.contains(.option) { carbonModifiers |= UInt32(optionKey) }
+        if modifiers.contains(.control) { carbonModifiers |= UInt32(controlKey) }
+        if modifiers.contains(.shift) { carbonModifiers |= UInt32(shiftKey) }
+
+        let hotKeyID = EventHotKeyID(signature: GlobalHotkeyManager.hotKeySignature, id: 1)
+        let status = RegisterEventHotKey(UInt32(keyCode), carbonModifiers, hotKeyID,
+                                         GetApplicationEventTarget(), 0, &hotKeyRef)
+        guard status == noErr else {
+            print("[GlobalHotkeyManager] RegisterEventHotKey failed (\(status)), falling back to event monitors")
+            hotKeyRef = nil
+            return .registrationFailed(status)
+        }
+        return nil
+    }
+
+    private func unregisterHotkey() {
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+            hotKeyRef = nil
+        }
+        if let monitor = globalEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalEventMonitor = nil
+        }
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+    }
+
+    private static let hotKeySignature: OSType = 0x47_53_4E_50 // 'GSNP'
+
+    private static let hotKeyHandler: EventHandlerUPP = { _, event, _ in
+        var hotKeyID = EventHotKeyID()
+        let status = GetEventParameter(event,
+                                       EventParamName(kEventParamDirectObject),
+                                       EventParamType(typeEventHotKeyID),
+                                       nil,
+                                       MemoryLayout<EventHotKeyID>.size,
+                                       nil,
+                                       &hotKeyID)
+        guard status == noErr, hotKeyID.signature == GlobalHotkeyManager.hotKeySignature else {
+            return OSStatus(eventNotHandledErr)
+        }
+        DispatchQueue.main.async {
+            SnippetSearchWindowController.showSearchWindow()
+        }
+        return noErr
+    }
+
     private func matchesShortcut(event: NSEvent, keyCode: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
         let eventModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         return Int(event.keyCode) == keyCode && eventModifiers == modifiers
@@ -136,6 +229,11 @@ class GlobalHotkeyManager {
     }
     
     private func checkAndReregisterHotkeysIfNeeded() {
+        // A Carbon hot key stays live until unregistered and needs no Accessibility permission.
+        // Only the NSEvent fallback can go deaf (e.g. permission granted after launch), and a
+        // refresh also retries Carbon in case its earlier failure was transient.
+        guard hotKeyRef == nil else { return }
+
         // NSEvent monitors don't have a direct way to check if they're still active,
         // but we can test if they're working by checking if the monitors are nil
         // or by periodically re-registering them to ensure they stay active
