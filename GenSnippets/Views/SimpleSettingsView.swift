@@ -11,7 +11,8 @@ struct SimpleSettingsView: View {
     @State private var tempKeyCode: Int = 0
     @State private var tempModifiers = NSEvent.ModifierFlags()
     @State private var hasUnsavedShortcut = false
-    
+    @ObservedObject private var hotkeyManager = GlobalHotkeyManager.shared
+
     var body: some View {
         VStack(spacing: 0) {
             // Simple Header
@@ -162,6 +163,23 @@ struct SimpleSettingsView: View {
                                 }
                             }
                         }
+
+                        if let reason = hotkeyManager.fallbackReason {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.orange)
+                                Text(shortcutWarning(for: reason))
+                                    .font(.system(size: 12))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color.orange.opacity(0.1))
+                            )
+                        }
                     }
                 }
                 .padding(20)
@@ -182,6 +200,18 @@ struct SimpleSettingsView: View {
         )
     }
     
+    private func shortcutWarning(for reason: GlobalHotkeyManager.FallbackReason) -> String {
+        switch reason {
+        case .noPrimaryModifier:
+            return "Add ⌘, ⌃ or ⌥ to this shortcut. With ⇧ alone it fires while you type, "
+                + "and the keystroke still reaches the app you're typing in."
+        case .registrationFailed(let status):
+            return "macOS didn't let GenSnippets reserve this shortcut (error \(status)). "
+                + "It still opens search, but the keystroke also reaches the app you're typing in, "
+                + "so a terminal may print stray characters. Try another combination."
+        }
+    }
+
     private func checkShortcutChanged() {
         hasUnsavedShortcut = (tempKeyCode != searchShortcutKeyCode || tempModifiers != searchShortcutModifiers)
     }
