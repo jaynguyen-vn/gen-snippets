@@ -6,6 +6,19 @@ Format: `### <version> (build <n>) — <YYYY-MM-DD>` followed by short bullets. 
 
 ---
 
+## v2.10.11 (build 31) — 2026-12-15
+
+### Fixed
+- **The search shortcut no longer leaks into the app in front.** The shortcut was watched with an `NSEvent` global monitor, which sees a keystroke but cannot stop it, so the frontmost app received it as well. A terminal that reports keys as CSI-u sequences (seen in Rex) handed it to the shell, which printed stray text such as `1;5u` on every press; other apps could act on it without showing anything. The shortcut is now registered with macOS as a Carbon hot key, which takes the keystroke before any app sees it and needs no Accessibility permission.
+
+### Added
+- Settings shows a warning when the shortcut cannot be reserved: a combination with only ⇧, which as a hot key would swallow ordinary typing, or an error from macOS when registering it. In both cases search still opens through the old monitor, and the warning says the keystroke also reaches the app in front.
+
+### Affected files
+- `Services/GlobalHotkeyManager.swift`, `Views/SimpleSettingsView.swift`
+
+---
+
 ## v2.10.10 (build 30) — 2026-10-10
 
 ### Changed
