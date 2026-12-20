@@ -613,25 +613,32 @@ struct ShareImportSheet: View {
         guard let data = shareData else { return }
 
         currentStep = .importing
+        let choices = resolutions
+        let category = selectedCategoryId
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = shareService.importWithResolutions(
-                shareData: data,
-                resolutions: resolutions,
-                targetCategoryId: selectedCategoryId
-            )
-
-            DispatchQueue.main.async {
-                importResult = result
-
-                // Refresh data
-                categoryViewModel.fetchCategories()
-                snippetsViewModel.fetchSnippets()
-
-                // Post notification for other views
-                NotificationCenter.default.post(name: NSNotification.Name("RefreshData"), object: nil)
-
-                currentStep = .complete
+            do {
+                let result = try shareService.importWithResolutions(
+                    shareData: data,
+                    resolutions: choices,
+                    targetCategoryId: category
+                )
+                DispatchQueue.main.async {
+                    importResult = result
+                    categoryViewModel.fetchCategories()
+                    snippetsViewModel.fetchSnippets()
+                    NotificationCenter.default.post(name: NSNotification.Name("RefreshData"), object: nil)
+                    currentStep = .complete
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    shareData = nil
+                    conflicts = []
+                    resolutions = [:]
+                    selectedFileName = nil
+                    errorMessage = "Import failed. \(error.localizedDescription)"
+                    currentStep = .selectFile
+                }
             }
         }
     }

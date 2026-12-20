@@ -1,21 +1,22 @@
 import Foundation
 
 class ShareService {
-    static let shared = ShareService()
+    static let shared = ShareService(storage: .shared)
 
-    private let localStorageService = LocalStorageService.shared
+    private let storage: LocalStorageService
 
-    private init() {}
+    init(storage: LocalStorageService) {
+        self.storage = storage
+    }
 
     // MARK: - Export
 
     /// Export a single category with all its snippets
-    func exportCategory(_ category: Category) -> ShareExportData {
-        let allSnippets = localStorageService.loadSnippets()
-        let categorySnippets = allSnippets.filter { $0.categoryId == category.id }
+    func exportCategory(_ category: Category) throws -> ShareExportData {
+        let categorySnippets = try storage.snapshot().snippets.filter { $0.categoryId == category.id }
 
-        let shareSnippets = categorySnippets.map { snippet in
-            ShareSnippet(from: snippet, categoryName: category.name)
+        let shareSnippets = try categorySnippets.map { snippet in
+            try ShareSnippet(from: snippet, categoryName: category.name, attachments: storage.attachments)
         }
 
         return ShareExportData(
@@ -25,21 +26,20 @@ class ShareService {
     }
 
     /// Export selected snippets by their IDs
-    func exportSnippets(_ snippetIds: Set<String>) -> ShareExportData {
-        let allSnippets = localStorageService.loadSnippets()
-        let allCategories = localStorageService.loadCategories()
+    func exportSnippets(_ snippetIds: Set<String>) throws -> ShareExportData {
+        let library = try storage.snapshot()
 
         // Build category lookup
         var categoryNameById: [String: String] = [:]
-        for category in allCategories {
+        for category in library.categories {
             categoryNameById[category.id] = category.name
         }
 
-        let selectedSnippets = allSnippets.filter { snippetIds.contains($0.id) }
+        let selectedSnippets = library.snippets.filter { snippetIds.contains($0.id) }
 
-        let shareSnippets = selectedSnippets.map { snippet in
+        let shareSnippets = try selectedSnippets.map { snippet in
             let categoryName = snippet.categoryId.flatMap { categoryNameById[$0] }
-            return ShareSnippet(from: snippet, categoryName: categoryName)
+            return try ShareSnippet(from: snippet, categoryName: categoryName, attachments: storage.attachments)
         }
 
         // If all snippets are from the same category, include the category name
@@ -52,19 +52,14 @@ class ShareService {
         )
     }
 
-    /// Write ShareExportData to a temporary file and return the URL
-    func writeToFile(_ data: ShareExportData, filename: String) throws -> URL {
+    func writeToFile(_ data: ShareExportData, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
         let jsonData = try encoder.encode(data)
 
-        let tempDir = FileManager.default.temporaryDirectory
-        let fileURL = tempDir.appendingPathComponent(filename)
-
-        try jsonData.write(to: fileURL)
-        return fileURL
+        try jsonData.write(to: url, options: .atomic)
     }
 
     /// Generate a filename for export
@@ -86,6 +81,7 @@ class ShareService {
 
     /// Parse a share file and return the data
     func parseShareFile(from url: URL) throws -> ShareExportData {
+        guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
         let data = try Data(contentsOf: url)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -94,7 +90,7 @@ class ShareService {
 
     /// Detect conflicts between imported data and existing data
     func detectConflicts(in shareData: ShareExportData) -> [SnippetConflictInfo] {
-        let existingSnippets = localStorageService.loadSnippets()
+        let existingSnippets = storage.loadSnippets()
 
         // Build command -> snippet lookup
         var existingByCommand: [String: Snippet] = [:]
@@ -119,181 +115,102 @@ class ShareService {
         return conflicts
     }
 
-    /// Generate a unique command by adding "(copy)" suffix
+    /// Inserting the copy number near the start avoids firing the original trigger first.
     func generateUniqueCommand(_ baseCommand: String) -> String {
-        let existingSnippets = localStorageService.loadSnippets()
-        let existingCommands = Set(existingSnippets.map { $0.command })
-
-        var candidateCommand = "\(baseCommand) (copy)"
-        var counter = 2
-
-        while existingCommands.contains(candidateCommand) {
-            candidateCommand = "\(baseCommand) (copy \(counter))"
-            counter += 1
+        let existing = Set(storage.loadSnippets().map(\.command))
+        var number = 2
+        while true {
+            let prefix = String(baseCommand.prefix(1)) + String(number)
+            let candidate = prefix + baseCommand.dropFirst().prefix(CommandValidation.lengthRange.upperBound - prefix.count)
+            if !existing.contains(candidate) { return candidate }
+            number += 1
         }
-
-        return candidateCommand
     }
 
-    /// Find or create a category by name, returning the category ID
-    func findOrCreateCategory(name: String) -> String {
-        let existingCategories = localStorageService.loadCategories()
-
-        // Check if category exists (case-insensitive)
-        if let existing = existingCategories.first(where: { $0.name.lowercased() == name.lowercased() }) {
-            return existing.id
+    private enum ImportError: LocalizedError {
+        case invalidCommand
+        var errorDescription: String? {
+            "Each imported command must be unique and contain 2 to 50 characters. Check the commands and try again."
         }
+    }
 
-        // Create new category with "(Imported)" suffix if name conflicts
-        let finalName: String
-        if existingCategories.contains(where: { $0.name.lowercased() == name.lowercased() }) {
-            finalName = generateUniqueCategoryName(name)
-        } else {
-            finalName = name
+    private func categoryId(for name: String?, target: String?, categories: inout [Category]) -> String? {
+        if let target = target { return target == "uncategory" ? nil : target }
+        guard let name = name else { return nil }
+        if let match = categories.first(where: { $0.name.lowercased() == name.lowercased() }) {
+            return match.id
         }
-
-        let newCategory = Category(
-            _id: localStorageService.generateId(),
-            name: finalName,
-            description: nil,
-            userId: nil,
-            isDeleted: false,
-            createdAt: Date().description,
-            updatedAt: Date().description
+        let category = Category(
+            _id: storage.generateId(), name: name, description: nil, userId: nil,
+            isDeleted: false, createdAt: Date().description, updatedAt: Date().description
         )
-
-        _ = localStorageService.createCategory(newCategory)
-        return newCategory.id
+        categories.append(category)
+        return category.id
     }
 
-    /// Generate a unique category name with "(Imported)" suffix
-    func generateUniqueCategoryName(_ baseName: String) -> String {
-        let existingCategories = localStorageService.loadCategories()
-        let existingNames = Set(existingCategories.map { $0.name.lowercased() })
-
-        var candidateName = "\(baseName) (Imported)"
-        var counter = 2
-
-        while existingNames.contains(candidateName.lowercased()) {
-            candidateName = "\(baseName) (Imported \(counter))"
-            counter += 1
-        }
-
-        return candidateName
-    }
-
-    /// Import snippets with user-specified resolutions
-    /// - Parameters:
-    ///   - shareData: The parsed share data
-    ///   - resolutions: Map of command -> resolution for conflicting snippets
-    ///   - targetCategoryId: Optional category to import all snippets into (overrides category hints)
-    /// - Returns: Import result summary
-    /// Convert imported Base64 image items to file-based storage
-    private func convertImportedItems(_ items: [RichContentItem]?, snippetId: String) -> [RichContentItem]? {
-        guard let items = items else { return nil }
-        return items.map { item in
-            let withImage = RichContentService.shared.imageItemFromBase64(item, snippetId: snippetId)
-            return RichContentService.shared.rtfdItemFromBase64(withImage, snippetId: snippetId)
-        }
-    }
-
+    /// Stage all selected attachments before committing the library. Skipped conflicts may
+    /// refer to missing files and must not block the rest of the import.
     func importWithResolutions(
         shareData: ShareExportData,
         resolutions: [String: ConflictResolution],
         targetCategoryId: String?
-    ) -> ShareImportResult {
+    ) throws -> ShareImportResult {
+        let revision = storage.currentRevision
+        let library = try storage.snapshot()
+        var snippets = library.snippets
+        var categories = library.categories
+        let category = categoryId(for: shareData.categoryName, target: targetCategoryId, categories: &categories)
+        var existingByCommand: [String: Int] = [:]
+        for index in snippets.indices {
+            existingByCommand[snippets[index].command] = index
+        }
+
         var result = ShareImportResult()
-
-        let existingSnippets = localStorageService.loadSnippets()
-        var existingByCommand: [String: Snippet] = [:]
-        for snippet in existingSnippets {
-            existingByCommand[snippet.command] = snippet
-        }
-
-        // Determine category ID for imported snippets
-        let categoryId: String?
-        if let targetId = targetCategoryId {
-            categoryId = targetId == "uncategory" ? nil : targetId
-        } else if let categoryName = shareData.categoryName {
-            categoryId = findOrCreateCategory(name: categoryName)
-        } else {
-            categoryId = nil
-        }
-
-        for shareSnippet in shareData.snippets {
-            if let existingSnippet = existingByCommand[shareSnippet.command] {
-                // Conflict - apply resolution
-                guard let resolution = resolutions[shareSnippet.command] else {
-                    result.snippetsSkipped += 1
-                    continue
+        try storage.attachments.withImport { staged in
+            var usedCommands = Set<String>()
+            for source in shareData.snippets {
+                var command = source.command
+                var replaceIndex: Int?
+                if let index = existingByCommand[command] {
+                    switch resolutions[command] ?? .skip {
+                    case .skip:
+                        result.snippetsSkipped += 1
+                        continue
+                    case .overwrite:
+                        replaceIndex = index
+                        result.snippetsOverwritten += 1
+                    case .rename(let newCommand):
+                        command = newCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+                        result.snippetsRenamed += 1
+                    }
+                } else {
+                    result.snippetsImported += 1
                 }
 
-                switch resolution {
-                case .skip:
-                    result.snippetsSkipped += 1
-
-                case .overwrite:
-                    let convertedItems = convertImportedItems(shareSnippet.richContentItems, snippetId: existingSnippet.id)
-                    let updated = Snippet(
-                        _id: existingSnippet.id,
-                        command: shareSnippet.command,
-                        content: shareSnippet.content,
-                        description: shareSnippet.description,
-                        categoryId: categoryId,
-                        userId: nil,
-                        isDeleted: false,
-                        createdAt: existingSnippet.createdAt,
-                        updatedAt: Date().description,
-                        contentType: shareSnippet.contentType,
-                        richContentItems: convertedItems
-                    )
-                    _ = localStorageService.updateSnippet(existingSnippet.id, updated)
-                    result.snippetsOverwritten += 1
-
-                case .rename(let newCommand):
-                    let newId = localStorageService.generateId()
-                    let convertedItems = convertImportedItems(shareSnippet.richContentItems, snippetId: newId)
-                    let newSnippet = Snippet(
-                        _id: newId,
-                        command: newCommand,
-                        content: shareSnippet.content,
-                        description: shareSnippet.description,
-                        categoryId: categoryId,
-                        userId: nil,
-                        isDeleted: false,
-                        createdAt: Date().description,
-                        updatedAt: Date().description,
-                        contentType: shareSnippet.contentType,
-                        richContentItems: convertedItems
-                    )
-                    _ = localStorageService.createSnippet(newSnippet)
-                    result.snippetsRenamed += 1
+                guard usedCommands.insert(command).inserted,
+                      replaceIndex != nil || (existingByCommand[command] == nil &&
+                        CommandValidation.lengthRange.contains(command.count)) else {
+                    throw ImportError.invalidCommand
                 }
-            } else {
-                // No conflict - create new snippet
-                let newId = localStorageService.generateId()
-                let convertedItems = convertImportedItems(shareSnippet.richContentItems, snippetId: newId)
-                let newSnippet = Snippet(
-                    _id: newId,
-                    command: shareSnippet.command,
-                    content: shareSnippet.content,
-                    description: shareSnippet.description,
-                    categoryId: categoryId,
-                    userId: nil,
-                    isDeleted: false,
-                    createdAt: Date().description,
-                    updatedAt: Date().description,
-                    contentType: shareSnippet.contentType,
-                    richContentItems: convertedItems
+                let id = replaceIndex.map { snippets[$0].id } ?? storage.generateId()
+                let items = try source.richContentItems.map { try staged.decode($0, snippetId: id) }
+                let now = Date().description
+                let snippet = Snippet(
+                    _id: id, command: command, content: source.content, description: source.description,
+                    categoryId: category, userId: nil, isDeleted: false,
+                    createdAt: replaceIndex.map { snippets[$0].createdAt } ?? now, updatedAt: now,
+                    contentType: source.contentType, richContentItems: items
                 )
-                _ = localStorageService.createSnippet(newSnippet)
-                result.snippetsImported += 1
+                if let index = replaceIndex {
+                    snippets[index] = snippet
+                } else {
+                    snippets.append(snippet)
+                }
             }
+            guard result.hasChanges else { return }
+            try LocalStorageService.validate(categories: categories, snippets: snippets)
+            try storage.replaceLibrary(categories: categories, snippets: snippets, expectedRevision: revision)
         }
-
-        // Force save to ensure data is persisted
-        localStorageService.forceSave()
-
         return result
     }
 }

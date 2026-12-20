@@ -43,7 +43,12 @@ struct ShortcutsGuideView: View {
                         ShortcutItem(
                             keys: ["Option", "Cmd", "E"],
                             description: "Open Snippet Search",
-                            note: "Quick access to search and insert snippets"
+                            note: "Default shortcut. Change it in Settings."
+                        ),
+                        ShortcutItem(
+                            keys: ["Esc"],
+                            description: "Undo a typed plain-text expansion",
+                            note: "Press within 3 seconds in a supported text field, before typing or clicking."
                         )
                     ])
 

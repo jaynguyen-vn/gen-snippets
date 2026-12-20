@@ -17,7 +17,7 @@ final class UpdaterService: ObservableObject {
 
     private init() {
         updaterController = SPUStandardUpdaterController(
-            startingUpdater: true,
+            startingUpdater: !RuntimeEnvironment.isRunningTests,
             updaterDelegate: nil,
             userDriverDelegate: nil
         )

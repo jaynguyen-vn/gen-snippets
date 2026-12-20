@@ -3,15 +3,16 @@ import Combine
 import UniformTypeIdentifiers
 
 struct SnippetDetailView: View {
-    let snippet: Snippet
-    let snippetsViewModel: LocalSnippetsViewModel
+    // A same-ID reload can change the parent selection while this editor still has a draft.
+    @State private var snippet: Snippet
+    @ObservedObject var snippetsViewModel: LocalSnippetsViewModel
     let categoryName: String?
     var onUpdate: (Snippet) -> Void
     var onDelete: () -> Void
 
     @State private var command: String
     @State private var description: String
-    @State private var hasChanges: Bool = false
+    @State private var reloadGeneration = 0
     @State private var isSaving: Bool = false
     @State private var showDeleteAlert: Bool = false
     @StateObject private var toastManager = ToastManager.shared
@@ -34,7 +35,7 @@ struct SnippetDetailView: View {
     }
 
     init(snippet: Snippet, snippetsViewModel: LocalSnippetsViewModel, categoryName: String? = nil, onUpdate: @escaping (Snippet) -> Void, onDelete: @escaping () -> Void) {
-        self.snippet = snippet
+        self._snippet = State(initialValue: snippet)
         self.snippetsViewModel = snippetsViewModel
         self.categoryName = categoryName
         self.onUpdate = onUpdate
@@ -50,6 +51,10 @@ struct SnippetDetailView: View {
     }
 
     var body: some View {
+        let validation = commandValidation
+        let latest = latestSnippet
+        let stale = latest?.hasSameEditorContent(as: snippet) != true
+        let canSave = !stale && hasChanges && !isSaving && validation.canSave && isContentValid
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: DSSpacing.xl) {
                 // Header
@@ -71,7 +76,7 @@ struct SnippetDetailView: View {
                             }
 
                             // Usage Statistics
-                            if let usage = usageTracker.getUsage(for: snippet.id), usage.usageCount > 0 {
+                            if let usage = usageTracker.getUsage(for: snippet.command), usage.usageCount > 0 {
                                 HStack(spacing: DSSpacing.xxs) {
                                     Image(systemName: "chart.bar.fill")
                                         .font(.system(size: DSIconSize.xs))
@@ -128,6 +133,7 @@ struct SnippetDetailView: View {
                                 Label("Delete", systemImage: "trash")
                             }
                             .buttonStyle(DSButtonStyle(.destructive, size: .medium))
+                            .disabled(stale)
 
                             Button(action: {
                                 saveSnippet()
@@ -144,8 +150,8 @@ struct SnippetDetailView: View {
                                 .frame(minWidth: 80)
                             }
                             .buttonStyle(DSButtonStyle(.primary, size: .medium))
-                            .disabled(!hasChanges || isSaving || command.isEmpty || !isContentValid)
-                            .opacity((!hasChanges || isSaving || command.isEmpty || !isContentValid) ? 0.6 : 1)
+                            .disabled(!canSave)
+                            .opacity(canSave ? 1 : 0.6)
                             .keyboardShortcut("s", modifiers: .command)
                             .help("Save changes")
                         }
@@ -158,6 +164,7 @@ struct SnippetDetailView: View {
                                     .font(.system(size: DSIconSize.sm))
                             }
                             .buttonStyle(DSButtonStyle(.destructive, size: .small))
+                            .disabled(stale)
                             .help("Delete Snippet")
 
                             Button(action: {
@@ -173,8 +180,8 @@ struct SnippetDetailView: View {
                                 }
                             }
                             .buttonStyle(DSButtonStyle(.primary, size: .small))
-                            .disabled(!hasChanges || isSaving || command.isEmpty || !isContentValid)
-                            .opacity((!hasChanges || isSaving || command.isEmpty || !isContentValid) ? 0.6 : 1)
+                            .disabled(!canSave)
+                            .opacity(canSave ? 1 : 0.6)
                             .keyboardShortcut("s", modifiers: .command)
                             .help("Save changes")
                         }
@@ -185,6 +192,19 @@ struct SnippetDetailView: View {
 
             DSDivider()
                 .padding(.horizontal, DSSpacing.lg)
+
+            if stale {
+                VStack(alignment: .leading, spacing: DSSpacing.sm) {
+                    if let latest = latest {
+                        Text("This snippet changed. Copy any edits you want to keep before reloading.")
+                        Button("Discard Edits and Reload") { reloadEditor(from: latest) }
+                    } else {
+                        Text("This snippet was removed. Copy any edits you want to keep.")
+                    }
+                }
+                .font(DSTypography.caption)
+                .padding(.horizontal, DSSpacing.xxl)
+            }
 
             // Form Fields
             ScrollView {
@@ -209,9 +229,6 @@ struct SnippetDetailView: View {
                                 onFocus: { focusedField = .command }
                             )
                             .font(DSTypography.code)
-                            .onChange(of: command) { _ in
-                                checkForChanges()
-                            }
 
                             if !command.isEmpty {
                                 Button(action: {
@@ -225,9 +242,7 @@ struct SnippetDetailView: View {
                             }
                         }
 
-                        Text("This text will trigger the snippet replacement")
-                            .font(DSTypography.caption)
-                            .foregroundColor(DSColors.textTertiary)
+                        CommandFeedback(validation: validation)
                     }
 
                     // Content: inline rich-text document + optional file/link attachments
@@ -252,21 +267,14 @@ struct SnippetDetailView: View {
                                 if !picked.isEmpty {
                                     extraItems.append(contentsOf: picked)
                                     contentDirty = true
-                                    checkForChanges()
                                 }
                             },
-                            onChange: {
-                                contentDirty = true
-                                checkForChanges()
-                            }
+                            onChange: { contentDirty = true }
                         )
 
                         SnippetFileAttachments(
                             items: $extraItems,
-                            onChange: {
-                                contentDirty = true
-                                checkForChanges()
-                            }
+                            onChange: { contentDirty = true }
                         )
                     }
 
@@ -283,17 +291,25 @@ struct SnippetDetailView: View {
                             onFocus: { focusedField = .description },
                             useMonospacedFont: false
                         )
-                        .onChange(of: description) { _ in
-                            checkForChanges()
-                        }
                     }
                 }
+                .id(reloadGeneration)
                 .padding(.horizontal, DSSpacing.xxl)
             }
 
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .toast($currentToast)
+            .onChange(of: latest) { updated in
+                guard let updated = updated, updated != snippet else { return }
+                if updated.hasSameEditorContent(as: snippet) {
+                    // Keep the draft when a move only changed the category.
+                    snippet = updated
+                    onUpdate(updated)
+                } else if !hasChanges {
+                    reloadEditor(from: updated)
+                }
+            }
             .alert(isPresented: $showDeleteAlert) {
                 Alert(
                     title: Text("Delete Snippet"),
@@ -323,69 +339,89 @@ struct SnippetDetailView: View {
 
     // MARK: - Validation
 
+    private var commandValidation: CommandValidation {
+        CommandValidation(command, in: snippetsViewModel.snippets, editing: snippet)
+    }
+
     private var isContentValid: Bool {
         if !attributedText.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if RichContentService.shared.containsAttachment(attributedText) { return true }
         return !extraItems.isEmpty
     }
 
-    private func checkForChanges() {
-        hasChanges = contentDirty ||
-                    command != snippet.command ||
-                    description != (snippet.description ?? "")
+    private var hasChanges: Bool {
+        contentDirty || command != snippet.command || description != (snippet.description ?? "")
+    }
+
+    private var latestSnippet: Snippet? {
+        snippetsViewModel.snippets.first { $0.id == snippet.id }
+    }
+
+    private func reloadEditor(from latest: Snippet) {
+        let components = RichContentService.shared.inlineComponents(for: latest)
+        snippet = latest
+        command = latest.command
+        description = latest.description ?? ""
+        attributedText = components.attributed
+        extraItems = components.extras
+        contentDirty = false
+        // Remount AppKit fields so a focused field cannot retain pre-reload text or undo history.
+        reloadGeneration += 1
+        onUpdate(latest)
     }
 
     private func saveSnippet() {
+        let validation = commandValidation
+        guard let latest = latestSnippet, latest.hasSameEditorContent(as: snippet),
+              hasChanges, !isSaving, validation.canSave, isContentValid else { return }
         isSaving = true
+        defer { isSaving = false }
 
-        let stored = RichContentService.shared.makeStoredItems(
-            attributed: attributedText,
-            extraItems: extraItems,
-            snippetId: snippet.id
-        )
+        // Metadata-only edits must preserve the original document, including legacy single items.
+        let stored: (content: String, contentType: RichContentType?, items: [RichContentItem]?)
+        if contentDirty {
+            stored = RichContentService.shared.makeStoredItems(
+                attributed: attributedText,
+                extraItems: extraItems,
+                snippetId: snippet.id
+            )
+            if stored.items == nil && (!extraItems.isEmpty || RichContentService.shared.containsAttachment(attributedText)) {
+                currentToast = Toast(type: .error, message: "Couldn’t save the attachments. Try again.", duration: 4)
+                return
+            }
+        } else {
+            stored = (latest.content, latest.contentType, latest.richContentItems)
+        }
 
         snippetsViewModel.updateSnippet(
             snippet.id,
-            command: command,
+            command: validation.command,
             content: stored.content,
             description: description.isEmpty ? nil : description,
-            categoryId: snippet.categoryId,
+            categoryId: latest.categoryId,
             contentType: stored.contentType,
+            richContentData: contentDirty ? nil : latest.richContentData,
+            richContentMimeType: contentDirty ? nil : latest.richContentMimeType,
             richContentItems: stored.items
         )
 
-        let updatedSnippet = Snippet(
-            _id: snippet.id,
-            command: command,
-            content: stored.content,
-            description: description.isEmpty ? nil : description,
-            categoryId: snippet.categoryId,
-            userId: snippet.userId,
-            isDeleted: snippet.isDeleted,
-            createdAt: snippet.createdAt,
-            updatedAt: Date().description,
-            contentType: stored.contentType,
-            richContentItems: stored.items
-        )
+        guard let saved = latestSnippet, saved.command == validation.command,
+              saved.content == stored.content, saved.richContentItems == stored.items,
+              (saved.description ?? "") == description else {
+            currentToast = Toast(type: .error, message: "Couldn’t save this snippet.", duration: 4)
+            return
+        }
 
-        onUpdate(updatedSnippet)
-
-        // Reclaim superseded rich files (old inline RTFD blob, images now embedded in the new
-        // RTFD, or removed attachments) while keeping everything still referenced. Always include
-        // the live file attachments so an RTFD-serialization fallback (items == nil) can never
-        // delete a file the user still has attached.
-        var referenced = Set((stored.items ?? []).map { $0.data })
-        referenced.formUnion(extraItems.map { $0.data })
-        RichContentService.shared.deleteUnreferencedFiles(for: snippet.id, keeping: referenced)
-
-        hasChanges = false
+        snippet = saved
+        command = saved.command
         contentDirty = false
-        isSaving = false
+        onUpdate(saved)
 
         currentToast = Toast(type: .success, message: "Snippet saved successfully", duration: 2.0)
     }
 
     private func deleteSnippet() {
+        guard latestSnippet?.hasSameEditorContent(as: snippet) == true else { return }
         snippetsViewModel.deleteSnippet(snippet.id)
 
         currentToast = Toast(type: .success, message: "Snippet deleted successfully", duration: 2.0)
@@ -396,6 +432,16 @@ struct SnippetDetailView: View {
     }
 
     @State private var cancellables = Set<AnyCancellable>()
+}
+
+extension Snippet {
+    // A move updates the category and timestamp without changing any field the editor can write.
+    func hasSameEditorContent(as other: Snippet) -> Bool {
+        id == other.id && command == other.command && description == other.description &&
+            content == other.content && contentType == other.contentType &&
+            richContentData == other.richContentData && richContentMimeType == other.richContentMimeType &&
+            richContentItems == other.richContentItems
+    }
 }
 
 private extension String {

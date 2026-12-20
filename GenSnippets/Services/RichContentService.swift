@@ -5,17 +5,15 @@ import UniformTypeIdentifiers
 // MARK: - Rich Content Service
 final class RichContentService {
 
-    static let shared = RichContentService()
+    static let shared = RichContentService(directory: FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+    ).first!.appendingPathComponent("GenSnippets/RichContent", isDirectory: true))
 
-    private init() {
+    let richContentDirectory: URL
+
+    init(directory: URL) {
+        richContentDirectory = directory
         createRichContentDirectoryIfNeeded()
-    }
-
-    // MARK: - Storage Directory
-
-    private var richContentDirectory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("GenSnippets/RichContent", isDirectory: true)
     }
 
     private func createRichContentDirectoryIfNeeded() {
@@ -89,13 +87,16 @@ final class RichContentService {
     // MARK: - File Storage
 
     func storeFile(_ sourceURL: URL, for snippetId: String) -> (path: String, mimeType: String)? {
-        let fileName = "\(snippetId)_\(sourceURL.lastPathComponent)"
+        // Editors stage files before Save. Each pick must leave the saved version intact.
+        let original = sourceURL.lastPathComponent
+        let suffix = original.utf8.count <= 160 ? original : "attachment." + sourceURL.pathExtension
+        let fileName = "\(snippetId)_\(UUID().uuidString)_\(suffix)"
         let destURL = richContentDirectory.appendingPathComponent(fileName)
 
         do {
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try FileManager.default.removeItem(at: destURL)
-            }
+            let values = try sourceURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true,
+                  !snippetId.contains("/") else { return nil }
             try FileManager.default.copyItem(at: sourceURL, to: destURL)
             let mimeType = mimeTypeForPath(sourceURL.path)
             return (destURL.path, mimeType)
@@ -111,212 +112,7 @@ final class RichContentService {
         return url
     }
 
-    // MARK: - Insert Rich Content
-
-    /// - Parameter metafieldValues: user-entered `{{field}}` values (from the input dialog). When
-    ///   non-empty they're substituted into the document's text runs while inline images are kept,
-    ///   so a snippet can carry BOTH images and `{{field}}` placeholders. Empty for the normal path.
-    func insertRichContent(
-        for snippet: Snippet,
-        metafieldValues: [String: String] = [:],
-        completion: @escaping () -> Void = {}
-    ) {
-        let items = snippet.allRichContentItems
-
-        if items.isEmpty {
-            print("[RichContentService] No rich content items for snippet: \(snippet.command)")
-            completion()
-            return
-        }
-
-        let clipboardLease = ClipboardPasteCoordinator.shared.beginLease()
-        let previousClipboard = clipboardLease.originalClipboardString
-
-        // A lone inline rich-text document pastes as ONE Cmd+V (seamless text + inline images).
-        if items.count == 1, items[0].type == .inlineRichText {
-            insertInlineRichText(
-                items[0],
-                metafieldValues: metafieldValues,
-                previousClipboard: previousClipboard,
-                clipboardLease: clipboardLease,
-                completion: completion
-            )
-            return
-        }
-
-        // Otherwise paste each item sequentially with a small delay between each.
-        insertMultipleItems(
-            items,
-            at: 0,
-            metafieldValues: metafieldValues,
-            previousClipboard: previousClipboard,
-            clipboardLease: clipboardLease,
-            completion: completion
-        )
-    }
-
-    /// Paste a single inline rich-text (RTFD) document in one Cmd+V. Rich-text apps receive
-    /// text + inline images; plain-text targets get the plain-text fallback (images dropped).
-    private func insertInlineRichText(
-        _ item: RichContentItem,
-        metafieldValues: [String: String] = [:],
-        previousClipboard: String?,
-        clipboardLease: ClipboardPasteCoordinator.Lease,
-        completion: @escaping () -> Void
-    ) {
-        guard let data = loadRTFD(from: item.data),
-              let attr = try? NSAttributedString(
-                  data: data,
-                  options: [.documentType: NSAttributedString.DocumentType.rtfd],
-                  documentAttributes: nil) else {
-            print("[RichContentService] Failed to load inline RTFD for paste")
-            ClipboardPasteCoordinator.shared.restoreNow(clipboardLease, completion: completion)
-            return
-        }
-
-        // Resolve {{field}} values + dynamic keywords in the text runs while preserving image attachments.
-        let resolved = resolveKeywords(in: attr, previousClipboard: previousClipboard, metafieldValues: metafieldValues)
-
-        // App-aware paste. RTFD-aware apps (Notes/TextEdit/Mail/Word) get the seamless single paste.
-        // Chat/web apps (Slack/Discord/browsers/Electron) only accept ONE content kind per paste —
-        // they drop an inline image when text is present — so paste text and images SEPARATELY.
-        // Terminals/password fields get plain text only (images would garble).
-        let category = EdgeCaseHandler.detectAppCategory()
-        switch category {
-        case .standard, .ide, .unknown:
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            writeAttributedString(resolved, to: pasteboard)
-            let ourChangeCount = pasteboard.changeCount
-            ClipboardPasteCoordinator.shared.recordWrite(
-                changeCount: ourChangeCount,
-                for: clipboardLease
-            )
-
-            // Give the pbs write time to propagate cross-process before posting Cmd+V — same
-            // stale-clipboard-after-idle race the plain-text path guards against (see
-            // TextReplacementService.insertText). This path had no settle at all before.
-            guard TextReplacementService.settlePasteboardWrite(category: category, ourChangeCount: ourChangeCount) else {
-                #if DEBUG
-                print("[RichContentService] ⚠️ Pasteboard write did not settle — aborting inline rich paste")
-                #endif
-                ClipboardPasteCoordinator.shared.restoreNow(
-                    clipboardLease,
-                    completion: completion
-                )
-                return
-            }
-
-            simulatePaste()
-            // Restore only after the target has had time to consume the paste, and only if the
-            // clipboard still holds our write — otherwise Cmd+V would read the restored (stale)
-            // content, or we'd clobber something the user copied meanwhile. See TextReplacementService.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                ClipboardPasteCoordinator.shared.restoreIfCurrent(
-                    clipboardLease,
-                    completion: completion
-                )
-            }
-        default:
-            let allowsImages: Bool
-            switch category {
-            case .terminal, .sshSession, .passwordField: allowsImages = false
-            default: allowsImages = true
-            }
-            let units = pasteUnits(from: resolved, includeImages: allowsImages)
-            pasteSequentialUnits(
-                units,
-                at: 0,
-                previousClipboard: previousClipboard,
-                clipboardLease: clipboardLease,
-                completion: completion
-            )
-        }
-    }
-
-    private enum InlinePasteUnit {
-        case text(String)
-        case image(NSImage)
-    }
-
-    /// Decompose an inline document into ordered text / image units for sequential pasting into apps
-    /// that can't take an inline image alongside text in a single paste.
-    private func pasteUnits(from attr: NSAttributedString, includeImages: Bool) -> [InlinePasteUnit] {
-        var units: [InlinePasteUnit] = []
-        let ns = attr.string as NSString
-        attr.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attr.length), options: []) { value, range, _ in
-            if let attachment = value as? NSTextAttachment {
-                if includeImages, let image = self.image(from: attachment) {
-                    units.append(.image(image))
-                }
-            } else {
-                let text = ns.substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
-                if !text.isEmpty { units.append(.text(text)) }
-            }
-        }
-        return units
-    }
-
-    private func pasteSequentialUnits(
-        _ units: [InlinePasteUnit],
-        at index: Int,
-        previousClipboard: String?,
-        clipboardLease: ClipboardPasteCoordinator.Lease,
-        completion: @escaping () -> Void
-    ) {
-        guard index < units.count else {
-            // All units pasted. Snapshot the clipboard state (still holds the last unit) and restore
-            // the user's clipboard only after the target consumed the final paste and only if nothing
-            // else changed it meanwhile — mirrors the plain-text restore guard.
-            let lastCount = NSPasteboard.general.changeCount
-            ClipboardPasteCoordinator.shared.recordWrite(
-                changeCount: lastCount,
-                for: clipboardLease
-            )
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                ClipboardPasteCoordinator.shared.restoreIfCurrent(
-                    clipboardLease,
-                    completion: completion
-                )
-            }
-            return
-        }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        switch units[index] {
-        case .text(let string):
-            pasteboard.setString(string, forType: .string)
-        case .image(let image):
-            pasteboard.writeObjects([image])
-        }
-        let ourChangeCount = pasteboard.changeCount
-        ClipboardPasteCoordinator.shared.recordWrite(
-            changeCount: ourChangeCount,
-            for: clipboardLease
-        )
-        guard TextReplacementService.settlePasteboardWrite(category: EdgeCaseHandler.detectAppCategory(), ourChangeCount: ourChangeCount) else {
-            #if DEBUG
-            print("[RichContentService] ⚠️ Pasteboard write did not settle — aborting sequential unit paste")
-            #endif
-            ClipboardPasteCoordinator.shared.restoreNow(
-                clipboardLease,
-                completion: completion
-            )
-            return
-        }
-        simulatePaste()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            self.pasteSequentialUnits(
-                units,
-                at: index + 1,
-                previousClipboard: previousClipboard,
-                clipboardLease: clipboardLease,
-                completion: completion
-            )
-        }
-    }
-
-    private func image(from attachment: NSTextAttachment) -> NSImage? {
+    func image(from attachment: NSTextAttachment) -> NSImage? {
         if let data = attachment.fileWrapper?.regularFileContents, let image = NSImage(data: data) {
             return image
         }
@@ -362,138 +158,6 @@ final class RichContentService {
             }
         }
         return result
-    }
-
-    private func insertMultipleItems(
-        _ items: [RichContentItem],
-        at index: Int,
-        metafieldValues: [String: String] = [:],
-        previousClipboard: String?,
-        clipboardLease: ClipboardPasteCoordinator.Lease,
-        completion: @escaping () -> Void
-    ) {
-        guard index < items.count else {
-            // All items inserted. Snapshot the clipboard state (still holds the last item) and only
-            // restore if nothing else changed it meanwhile — an unconditional restore would clobber
-            // a copy the user made during the multi-item paste sequence.
-            let lastCount = NSPasteboard.general.changeCount
-            ClipboardPasteCoordinator.shared.recordWrite(
-                changeCount: lastCount,
-                for: clipboardLease
-            )
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                ClipboardPasteCoordinator.shared.restoreIfCurrent(
-                    clipboardLease,
-                    completion: completion
-                )
-            }
-            return
-        }
-
-        let item = items[index]
-        insertSingleItem(
-            item,
-            metafieldValues: metafieldValues,
-            previousClipboard: previousClipboard,
-            clipboardLease: clipboardLease
-        ) { succeeded in
-            guard succeeded else {
-                completion()
-                return
-            }
-            // After inserting this item, wait and insert the next
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                self.insertMultipleItems(
-                    items,
-                    at: index + 1,
-                    metafieldValues: metafieldValues,
-                    previousClipboard: previousClipboard,
-                    clipboardLease: clipboardLease,
-                    completion: completion
-                )
-            }
-        }
-    }
-
-    private func insertSingleItem(
-        _ item: RichContentItem,
-        metafieldValues: [String: String] = [:],
-        previousClipboard: String?,
-        clipboardLease: ClipboardPasteCoordinator.Lease,
-        completion: @escaping (Bool) -> Void
-    ) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-
-        switch item.type {
-        case .plainText:
-            // Resolve dynamic keywords ({time}, {uuid}, {clipboard}, …) for text blocks.
-            // {clipboard}/{upper}/{lower} resolve from the coordinator's original snapshot.
-            // Limitations (mixed snippets only): {cursor} is left as-is — the engine pastes
-            // each block separately and cannot position the caret across multiple pastes;
-            // {{metafield}} interactive dialogs are not run here (only on the pure plainText path).
-            let withFields = metafieldValues.isEmpty
-                ? item.data
-                : MetafieldService.shared.replaceMetafields(item.data, with: metafieldValues)
-            let processed = TextReplacementService.shared.processSpecialKeywords(
-                withFields,
-                clipboardSnapshot: previousClipboard
-            )
-            pasteboard.clearContents()
-            pasteboard.setString(processed, forType: .string)
-
-        case .image:
-            if let image = loadImageSmart(from: item.data) {
-                pasteboard.writeObjects([image])
-            }
-
-        case .url:
-            if let url = URL(string: item.data) {
-                pasteboard.setString(item.data, forType: .URL)
-                pasteboard.setString(item.data, forType: .string)
-                pasteboard.writeObjects([url as NSURL])
-            }
-
-        case .file:
-            if let fileURL = loadFileURL(from: item.data) {
-                pasteboard.writeObjects([fileURL as NSURL])
-            }
-
-        case .inlineRichText:
-            // Sequential-paste path (inline doc as one item in a mixed list, e.g. inline + file).
-            // Resolve dynamic keywords in text runs (attachments preserved) before writing RTFD + RTF
-            // + plain-text fallbacks.
-            if let data = loadRTFD(from: item.data),
-               let attr = try? NSAttributedString(
-                   data: data,
-                   options: [.documentType: NSAttributedString.DocumentType.rtfd],
-                   documentAttributes: nil) {
-                let resolved = resolveKeywords(in: attr, previousClipboard: previousClipboard, metafieldValues: metafieldValues)
-                writeAttributedString(resolved, to: pasteboard)
-            }
-        }
-
-        let ourChangeCount = pasteboard.changeCount
-        ClipboardPasteCoordinator.shared.recordWrite(
-            changeCount: ourChangeCount,
-            for: clipboardLease
-        )
-        guard TextReplacementService.settlePasteboardWrite(category: EdgeCaseHandler.detectAppCategory(), ourChangeCount: ourChangeCount) else {
-            #if DEBUG
-            print("[RichContentService] ⚠️ Pasteboard write did not settle — skipping paste for this item")
-            #endif
-            ClipboardPasteCoordinator.shared.restoreNow(clipboardLease) {
-                completion(false)
-            }
-            return
-        }
-
-        simulatePaste()
-
-        // Call completion after paste completes
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            completion(true)
-        }
     }
 
     /// Write an attributed string to the pasteboard with RTFD + RTF + plain-text fallbacks so
@@ -848,39 +512,6 @@ final class RichContentService {
     }
 
 
-    // MARK: - Simulate Paste (Cmd+V)
-
-    private func simulatePaste() {
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-
-        // Key codes: Command = 0x37, V = 0x09
-        guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true),
-              let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
-              let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false),
-              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false) else {
-            return
-        }
-
-        cmdDown.flags = [.maskCommand, .maskNonCoalesced]
-        vDown.flags = [.maskCommand, .maskNonCoalesced]
-        vUp.flags = [.maskCommand, .maskNonCoalesced]
-        cmdUp.flags = .maskNonCoalesced
-        [cmdDown, vDown, vUp, cmdUp].forEach(ClipboardPasteCoordinator.markAsSynthetic)
-
-        // Post events with timing
-        cmdDown.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.002)
-
-        vDown.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.002)
-
-        vUp.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.002)
-
-        cmdUp.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.005)
-    }
-
     // MARK: - MIME Type Detection
 
     private func mimeTypeForPath(_ path: String) -> String {
@@ -978,109 +609,23 @@ final class RichContentService {
         return nil
     }
 
-    // MARK: - Export/Import Helpers
-
-    /// Convert image item from file path to Base64 for portable export.
-    func imageItemToBase64(_ item: RichContentItem) -> RichContentItem {
-        guard item.type == .image, isFilePath(item.data),
-              let imageData = try? Data(contentsOf: URL(fileURLWithPath: item.data)) else {
-            return item
-        }
-        return RichContentItem(
-            id: item.id, type: .image, data: imageData.base64EncodedString(),
-            mimeType: item.mimeType, fileName: item.fileName
-        )
-    }
-
-    /// Convert image item from Base64 to file-based storage after import.
-    func imageItemFromBase64(_ item: RichContentItem, snippetId: String) -> RichContentItem {
-        guard item.type == .image, !isFilePath(item.data),
-              let imageData = Data(base64Encoded: item.data) else {
-            return item
-        }
-        let fileName = "\(snippetId)_\(UUID().uuidString).png"
-        let destURL = richContentDirectory.appendingPathComponent(fileName)
-        do {
-            try imageData.write(to: destURL)
-            return RichContentItem(
-                id: item.id, type: .image, data: destURL.path,
-                mimeType: item.mimeType, fileName: item.fileName
-            )
-        } catch {
-            print("[RichContentService] Failed to save imported image: \(error)")
-            return item
-        }
-    }
-
-    /// Convert inline RTFD item from file path to Base64 for portable export
-    /// (same single RTFD `Data` blob used by store/load/paste — one representation end-to-end).
-    func rtfdItemToBase64(_ item: RichContentItem) -> RichContentItem {
-        guard item.type == .inlineRichText, isFilePath(item.data),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: item.data)) else {
-            return item
-        }
-        return RichContentItem(
-            id: item.id, type: .inlineRichText, data: data.base64EncodedString(),
-            mimeType: item.mimeType, fileName: item.fileName
-        )
-    }
-
-    /// Convert inline RTFD item from Base64 back to file-based storage after import.
-    func rtfdItemFromBase64(_ item: RichContentItem, snippetId: String) -> RichContentItem {
-        guard item.type == .inlineRichText, !isFilePath(item.data),
-              let data = Data(base64Encoded: item.data),
-              let result = storeRTFD(data, for: snippetId) else {
-            return item
-        }
-        return RichContentItem(
-            id: item.id, type: .inlineRichText, data: result.path,
-            mimeType: item.mimeType, fileName: item.fileName
-        )
-    }
-
     // MARK: - Cleanup
 
-    func deleteRichContent(for snippetId: String) {
+    /// Only sweep after a successful launch from disk. A pending debounced save can still
+    /// reference an older file on disk after an edit, deletion or interrupted restore.
+    func cleanupOrphanedContent(keeping paths: Set<String>, before launch: Date) {
         let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(at: richContentDirectory, includingPropertiesForKeys: nil) else { return }
-
-        // Exact-match the owning snippet id (filename is "<snippetId>_<…>"), same as
-        // deleteUnreferencedFiles — a hasPrefix match could delete another snippet's files
-        // whenever one snippet's id happens to be a prefix of another's.
-        for file in contents {
-            let owner = file.lastPathComponent.components(separatedBy: "_").first ?? ""
-            if owner == snippetId {
-                try? fm.removeItem(at: file)
-            }
-        }
-    }
-
-    /// Remove on-disk rich files belonging to a snippet that the new save no longer references
-    /// (e.g. a superseded inline `.rtfd` blob, or images embedded into a new RTFD, or a removed
-    /// file attachment). Keeps everything still referenced so live attachments survive.
-    func deleteUnreferencedFiles(for snippetId: String, keeping referencedPaths: Set<String>) {
-        let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(at: richContentDirectory, includingPropertiesForKeys: nil) else { return }
-        for file in contents {
-            // Exact-match the owning snippet id (filename is "<snippetId>_<…>") so one snippet's id
-            // being a prefix of another's can't delete the other's files.
-            let owner = file.lastPathComponent.components(separatedBy: "_").first ?? ""
-            if owner == snippetId, !referencedPaths.contains(file.path) {
-                try? fm.removeItem(at: file)
-            }
-        }
-    }
-
-    func cleanupOrphanedContent(validSnippetIds: Set<String>) {
-        let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(at: richContentDirectory, includingPropertiesForKeys: nil) else { return }
-
-        for file in contents {
-            let fileName = file.lastPathComponent
-            let snippetId = fileName.components(separatedBy: "_").first ?? ""
-            if !validSnippetIds.contains(snippetId) {
-                try? fm.removeItem(at: file)
-            }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .addedToDirectoryDateKey]
+        guard let files = try? fm.contentsOfDirectory(
+            at: richContentDirectory, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles
+        ) else { return }
+        // Enumeration may resolve symlinked parent directories differently from the stored URL.
+        let referenced = Set(paths.filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0).lastPathComponent })
+        for file in files where file.lastPathComponent.contains("_") && !referenced.contains(file.lastPathComponent) {
+            guard let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true,
+                  let added = values.addedToDirectoryDate, added < launch else { continue }
+            try? fm.removeItem(at: file)
         }
     }
 }

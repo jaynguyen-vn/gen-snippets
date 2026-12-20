@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 
 // MARK: - Metafield Model
 struct Metafield: Identifiable, Hashable {
@@ -58,24 +59,18 @@ class MetafieldService {
     }
 
     func replaceMetafields(_ text: String, with values: [String: String]) -> String {
-        var result = text
-        for (key, value) in values {
-            let patterns = [
-                "\\{\\{\(NSRegularExpression.escapedPattern(for: key))\\}\\}",
-                "\\{\\{\(NSRegularExpression.escapedPattern(for: key)):[^}]*\\}\\}"
-            ]
-            for pattern in patterns {
-                if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-                    result = regex.stringByReplacingMatches(
-                        in: result,
-                        options: [],
-                        range: NSRange(location: 0, length: result.utf16.count),
-                        withTemplate: value
-                    )
-                }
+        guard !values.isEmpty, let regex = Self.metafieldRegex else { return text }
+        let original = text as NSString
+        let result = NSMutableString(string: text)
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: original.length))
+        // Only resolve fields in the template. User input is literal, including $ and backslashes.
+        for match in matches.reversed() {
+            let key = original.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            if let value = values[key] {
+                result.replaceCharacters(in: match.range, with: value)
             }
         }
-        return result
+        return result as String
     }
 }
 
@@ -322,15 +317,15 @@ class MetafieldInputController {
     static let shared = MetafieldInputController()
 
     private var panel: MetafieldInputPanel?
-    private var previousApp: NSRunningApplication?
+    private var pendingActivation: AnyCancellable?
 
     private init() {}
 
-    func savePreviousApp() {
-        previousApp = NSWorkspace.shared.frontmostApplication
-    }
-
-    func showInputDialog(for snippet: Snippet, completion: @escaping (String?, [String: String]?) -> Void) {
+    func showInputDialog(
+        for snippet: Snippet, target: ExpansionTarget,
+        completion: @escaping (String?, [String: String]?) -> Void
+    ) {
+        let verifyFocus = target.captureFocus()
         let metafields = MetafieldService.shared.extractMetafields(snippet.content)
 
         guard !metafields.isEmpty else {
@@ -339,13 +334,14 @@ class MetafieldInputController {
         }
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self, target.isCurrent else { return completion(nil, nil) }
 
             // Create new panel
             let panel = MetafieldInputPanel()
             panel.setup(snippet: snippet, metafields: metafields) { [weak self] result, values in
                 self?.panel = nil
-                self?.restorePreviousApp {
+                self?.pendingActivation = target.returnFromPanel { returned in
+                    guard returned, result != nil, verifyFocus() else { return completion(nil, nil) }
                     completion(result, values)
                 }
             }
@@ -368,24 +364,6 @@ class MetafieldInputController {
             } else {
                 NSApp.activate(ignoringOtherApps: true)
                 panel.makeKeyAndOrderFront(nil)
-            }
-        }
-    }
-
-    private func restorePreviousApp(completion: @escaping () -> Void) {
-        if let app = previousApp {
-            previousApp = nil
-            app.activate(options: .activateIgnoringOtherApps)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                app.activate(options: .activateIgnoringOtherApps)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    completion()
-                }
-            }
-        } else {
-            previousApp = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                completion()
             }
         }
     }

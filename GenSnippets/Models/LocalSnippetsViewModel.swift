@@ -81,8 +81,6 @@ class LocalSnippetsViewModel: ObservableObject {
         _ = localStorageService.createSnippet(newSnippet)
         loadSnippets()
         lastUpdated = Date()
-        let itemCount = richContentItems?.count ?? (richContentData != nil ? 1 : 0)
-        print("[LocalSnippetsViewModel] Created snippet: \(command) (type: \(contentType?.displayName ?? "plainText"), items: \(itemCount))")
     }
 
     func updateSnippet(_ snippetId: String, command: String, content: String, description: String?, categoryId: String?, contentType: RichContentType? = nil, richContentData: String? = nil, richContentMimeType: String? = nil, richContentItems: [RichContentItem]? = nil) {
@@ -106,13 +104,10 @@ class LocalSnippetsViewModel: ObservableObject {
             _ = localStorageService.updateSnippet(snippetId, updatedSnippet)
             loadSnippets()
             lastUpdated = Date()
-            let itemCount = richContentItems?.count ?? (richContentData != nil ? 1 : 0)
-            print("[LocalSnippetsViewModel] Updated snippet: \(command) (type: \(contentType?.displayName ?? "plainText"), items: \(itemCount))")
         }
     }
     
     func deleteSnippet(_ snippetId: String) {
-        RichContentService.shared.deleteRichContent(for: snippetId)
         if localStorageService.deleteSnippet(snippetId) {
             loadSnippets()
             lastUpdated = Date()
@@ -122,7 +117,6 @@ class LocalSnippetsViewModel: ObservableObject {
 
     func deleteMultipleSnippets(_ snippetIds: Set<String>) {
         for snippetId in snippetIds {
-            RichContentService.shared.deleteRichContent(for: snippetId)
             _ = localStorageService.deleteSnippet(snippetId)
         }
         loadSnippets()
@@ -161,10 +155,6 @@ class LocalSnippetsViewModel: ObservableObject {
     }
     
     func clearAllData() {
-        // Clean up all rich content files before clearing data
-        for snippet in snippets {
-            RichContentService.shared.deleteRichContent(for: snippet.id)
-        }
         localStorageService.clearAllData()
         snippets = []
         lastUpdated = Date()

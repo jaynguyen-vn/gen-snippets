@@ -74,6 +74,7 @@ final class ClipboardPasteCoordinator {
   struct Lease {
     fileprivate let stateLease: ClipboardLeaseState.Lease
     let originalClipboardString: String?
+    let initialChangeCount: Int
   }
 
   static let shared = ClipboardPasteCoordinator()
@@ -83,6 +84,7 @@ final class ClipboardPasteCoordinator {
 
   private let condition = NSCondition()
   private var state = ClipboardLeaseState()
+  private var deferredTargets = [ExpansionTarget]()
   private var originalBackup: RichContentService.PasteboardBackup?
   private var originalClipboardString: String?
   private var isCapturing = false
@@ -112,7 +114,8 @@ final class ClipboardPasteCoordinator {
     condition.broadcast()
     let lease = Lease(
       stateLease: stateLease,
-      originalClipboardString: originalClipboardString
+      originalClipboardString: originalClipboardString,
+      initialChangeCount: snapshot.count
     )
     condition.unlock()
     return lease
@@ -120,7 +123,8 @@ final class ClipboardPasteCoordinator {
 
   private func captureStablePasteboardSnapshot() -> (
     string: String?,
-    backup: RichContentService.PasteboardBackup
+    backup: RichContentService.PasteboardBackup,
+    count: Int
   ) {
     let pasteboard = NSPasteboard.general
     var latestString: String?
@@ -133,10 +137,10 @@ final class ClipboardPasteCoordinator {
       latestString = pasteboard.string(forType: .string)
       latestBackup = RichContentService.shared.backupPasteboard()
       if pasteboard.changeCount == before {
-        break
+        return (latestString, latestBackup, before)
       }
     }
-    return (latestString, latestBackup)
+    return (latestString, latestBackup, -1)
   }
 
   func recordWrite(changeCount: Int, for lease: Lease) {
@@ -147,9 +151,10 @@ final class ClipboardPasteCoordinator {
 
   /// Called on the event-tap thread. This only mutates in-memory state; pasteboard I/O and replay happen
   /// later, so the tap remains comfortably below macOS's timeout threshold.
-  func deferPhysicalPasteIfNeeded() -> Bool {
+  func deferPhysicalPasteIfNeeded(at target: ExpansionTarget?) -> Bool {
     condition.lock()
     let shouldDefer = state.deferUserPaste()
+    if shouldDefer, let target { deferredTargets.append(target) }
     condition.unlock()
     return shouldDefer
   }
@@ -171,19 +176,21 @@ final class ClipboardPasteCoordinator {
     }
 
     guard state.expectedChangeCount != nil else {
-      let result = state.cancel(lease: lease.stateLease)
+      _ = state.cancel(lease: lease.stateLease)
+      let targets = deferredTargets
+      deferredTargets.removeAll()
       originalBackup = nil
       originalClipboardString = nil
-      isRestoring = (result?.deferredPasteCount ?? 0) > 0
+      isRestoring = !targets.isEmpty
       if !isRestoring {
         condition.broadcast()
       }
       condition.unlock()
       DispatchQueue.main.async {
-        self.replayDeferredPastes(count: result?.deferredPasteCount ?? 0)
+        self.replayDeferredPastes(targets)
         completion?()
       }
-      scheduleReplayProtectionRelease(deferredPasteCount: result?.deferredPasteCount ?? 0)
+      scheduleReplayProtectionRelease(deferredPasteCount: targets.count)
       return
     }
 
@@ -203,10 +210,10 @@ final class ClipboardPasteCoordinator {
     }
 
     condition.lock()
-    guard let result = state.complete(
+    guard state.complete(
       lease: lease.stateLease,
       observedChangeCount: observedChangeCount
-    ) else {
+    ) != nil else {
       isRestoring = false
       condition.broadcast()
       condition.unlock()
@@ -215,17 +222,19 @@ final class ClipboardPasteCoordinator {
     }
     originalBackup = nil
     originalClipboardString = nil
-    if result.deferredPasteCount == 0 {
+    let targets = deferredTargets
+    deferredTargets.removeAll()
+    if targets.isEmpty {
       isRestoring = false
       condition.broadcast()
     }
     condition.unlock()
 
     DispatchQueue.main.async {
-      self.replayDeferredPastes(count: result.deferredPasteCount)
+      self.replayDeferredPastes(targets)
       completion?()
     }
-    scheduleReplayProtectionRelease(deferredPasteCount: result.deferredPasteCount)
+    scheduleReplayProtectionRelease(deferredPasteCount: targets.count)
   }
 
   private func scheduleReplayProtectionRelease(deferredPasteCount: Int) {
@@ -247,22 +256,24 @@ final class ClipboardPasteCoordinator {
     event.getIntegerValueField(.eventSourceUserData) == syntheticEventMarker
   }
 
-  private func replayDeferredPastes(count: Int) {
-    guard count > 0 else { return }
-    for index in 0..<count {
+  private func replayDeferredPastes(_ targets: [ExpansionTarget]) {
+    for (index, target) in targets.enumerated() {
       DispatchQueue.main.asyncAfter(deadline: .now() + (Double(index) * 0.03)) {
-        Self.postSyntheticPaste()
+        Self.postSyntheticPaste(while: { target.isCurrent })
       }
     }
   }
 
-  static func postSyntheticPaste(interEventDelay: TimeInterval = 0.002) {
+  @discardableResult
+  static func postSyntheticPaste(
+    interEventDelay: TimeInterval = 0.002, while canPaste: () -> Bool
+  ) -> Bool {
     guard let source = CGEventSource(stateID: .hidSystemState),
           let commandDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true),
           let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
           let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false),
           let commandUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false) else {
-      return
+      return false
     }
 
     let events = [commandDown, vDown, vUp, commandUp]
@@ -272,9 +283,15 @@ final class ClipboardPasteCoordinator {
     vUp.flags = [.maskCommand, .maskNonCoalesced]
     commandUp.flags = .maskNonCoalesced
 
-    for event in events {
-      event.post(tap: .cghidEventTap)
-      Thread.sleep(forTimeInterval: interEventDelay)
-    }
+    guard canPaste() else { return false }
+    commandDown.post(tap: .cghidEventTap)
+    defer { commandUp.post(tap: .cghidEventTap) }
+    Thread.sleep(forTimeInterval: interEventDelay)
+    guard canPaste() else { return false }
+    vDown.post(tap: .cghidEventTap)
+    Thread.sleep(forTimeInterval: interEventDelay)
+    vUp.post(tap: .cghidEventTap)
+    Thread.sleep(forTimeInterval: interEventDelay)
+    return true
   }
 }

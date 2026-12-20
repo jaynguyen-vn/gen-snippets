@@ -1,86 +1,21 @@
 import SwiftUI
-import AppKit
 
 struct ModernSnippetSearchView: View {
-    @StateObject private var viewModel = LocalSnippetsViewModel()
-    @State private var searchText = ""
-    @State private var selectedSnippet: Snippet?
-    @State private var selectedSnippetId: String? = nil
-    @State private var hoveredSnippetId: String?
-    @State private var copiedSnippetId: String?
-    @State private var isSearchFocused: Bool = true
-    @FocusState private var textFieldFocused: Bool
-    @State private var cachedFilteredSnippets: [Snippet] = []
-    @State private var lastSearchText: String = ""
-    @State private var lastSnippetsCount: Int = 0
-    @State private var shouldScrollToSelection = false
+    let onInsert: (Snippet) -> Void
+    let onCancel: () -> Void
 
-    var filteredSnippets: [Snippet] {
-        return cachedFilteredSnippets
+    @StateObject private var search = SnippetRanking(
+        snippets: LocalStorageService.shared.loadSnippets(),
+        recentCommands: ModernSnippetSearchView.recentCommands()
+    )
+
+    private static func recentCommands() -> [String] {
+        UsageTracker.shared.getRecentlyUsedSnippets(limit: .max).map { $0.snippetCommand }
     }
 
-    private func updateFilteredSnippets() {
-        if searchText == lastSearchText && viewModel.snippets.count == lastSnippetsCount {
-            return
-        }
-
-        lastSearchText = searchText
-        lastSnippetsCount = viewModel.snippets.count
-
-        if searchText.isEmpty {
-            cachedFilteredSnippets = viewModel.snippets
-        } else {
-            cachedFilteredSnippets = viewModel.snippets.filter { snippet in
-                snippet.command.localizedCaseInsensitiveContains(searchText) ||
-                (snippet.description ?? "").localizedCaseInsensitiveContains(searchText) ||
-                snippet.content.localizedCaseInsensitiveContains(searchText)
-            }
-        }
-    }
-
-    private func copySnippetToClipboard(_ snippet: Snippet) {
-        withAnimation(DSAnimation.springQuick) {
-            copiedSnippetId = snippet.id
-        }
-
-        SnippetSearchWindowController.shared?.window?.close()
-        SnippetSearchWindowController.returnToPreviousApp()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            // insertSnippetDirectly owns the full clipboard lifecycle: it writes the processed
-            // content, pastes via Cmd+V, then restores the user's original clipboard. Do NOT write
-            // snippet.content here on a fixed delay — a stale raw write can land mid-paste (before a
-            // slow target consumes Cmd+V) and clobber the pasted result, and would leak raw
-            // {{field}} / {time} / {clipboard} placeholders onto the clipboard.
-            TextReplacementService.shared.insertSnippetDirectly(snippet)
-        }
-    }
-
-    private func selectNextSnippet() {
-        guard !filteredSnippets.isEmpty else { return }
-
-        let currentIndex = filteredSnippets.firstIndex(where: { $0.id == selectedSnippetId }) ?? -1
-        let nextIndex = min(currentIndex + 1, filteredSnippets.count - 1)
-
-        if nextIndex >= 0 && nextIndex < filteredSnippets.count {
-            let newSnippet = filteredSnippets[nextIndex]
-            selectedSnippet = newSnippet
-            selectedSnippetId = newSnippet.id
-            shouldScrollToSelection = true
-        }
-    }
-
-    private func selectPreviousSnippet() {
-        guard !filteredSnippets.isEmpty else { return }
-
-        let currentIndex = filteredSnippets.firstIndex(where: { $0.id == selectedSnippetId }) ?? filteredSnippets.count
-        let previousIndex = max(currentIndex - 1, 0)
-
-        if previousIndex >= 0 && previousIndex < filteredSnippets.count {
-            let newSnippet = filteredSnippets[previousIndex]
-            selectedSnippet = newSnippet
-            selectedSnippetId = newSnippet.id
-            shouldScrollToSelection = true
+    private func insertSelection() {
+        if let snippet = search.selectedSnippet {
+            onInsert(snippet)
         }
     }
 
@@ -88,46 +23,23 @@ struct ModernSnippetSearchView: View {
         VStack(spacing: 0) {
             searchHeader
             DSDivider()
-            mainContent
+            HStack(spacing: 0) {
+                snippetList
+                Rectangle()
+                    .fill(DSColors.border)
+                    .frame(width: 1)
+                snippetDetail
+            }
         }
         .frame(width: 880, height: 600)
         .dsModalBackground(cornerRadius: DSRadius.lg)
-        .onAppear {
-            viewModel.loadSnippets()
-            updateFilteredSnippets()
-            if let first = filteredSnippets.first {
-                selectedSnippet = first
-                selectedSnippetId = first.id
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isSearchFocused = true
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("MoveDownInSnippetList"))) { _ in
-            selectNextSnippet()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("MoveUpInSnippetList"))) { _ in
-            selectPreviousSnippet()
-        }
-        .onChange(of: searchText) { _ in
-            updateFilteredSnippets()
-            if let first = filteredSnippets.first {
-                selectedSnippet = first
-                selectedSnippetId = first.id
-                shouldScrollToSelection = true
-            } else {
-                selectedSnippet = nil
-                selectedSnippetId = nil
-            }
-        }
-        .onChange(of: viewModel.snippets) { _ in
-            updateFilteredSnippets()
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SnippetsUpdated"))) { notification in
             if let snippets = notification.object as? [Snippet] {
-                viewModel.snippets = snippets
-                updateFilteredSnippets()
+                search.updateSnippets(snippets)
             }
+        }
+        .onReceive(UsageTracker.shared.objectWillChange) { _ in
+            search.updateRecentCommands(Self.recentCommands())
         }
     }
 
@@ -149,18 +61,15 @@ struct ModernSnippetSearchView: View {
                 .font(.system(size: DSIconSize.md))
                 .foregroundColor(DSColors.textTertiary)
 
-            ModernSearchTextField(
-                text: $searchText,
-                placeholder: "Search snippets...",
-                isFocused: $isSearchFocused
-            ) {
-                if let snippet = selectedSnippet {
-                    copySnippetToClipboard(snippet)
-                }
-            }
+            QuickSearchTextField(
+                text: $search.query,
+                onMove: search.move,
+                onSubmit: insertSelection,
+                onCancel: onCancel
+            )
 
-            if !searchText.isEmpty {
-                Button(action: { searchText = "" }) {
+            if !search.query.isEmpty {
+                Button(action: { search.query = "" }) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: DSIconSize.sm))
                         .foregroundColor(DSColors.textTertiary)
@@ -184,8 +93,8 @@ struct ModernSnippetSearchView: View {
 
     private var resultCount: some View {
         Group {
-            if !searchText.isEmpty {
-                Text("\(filteredSnippets.count) result\(filteredSnippets.count == 1 ? "" : "s")")
+            if !search.query.isEmpty {
+                Text("\(search.results.count) result\(search.results.count == 1 ? "" : "s")")
                     .font(DSTypography.captionMedium)
                     .foregroundColor(DSColors.textTertiary)
             }
@@ -210,64 +119,45 @@ struct ModernSnippetSearchView: View {
         }
     }
 
-    private var mainContent: some View {
-        HStack(spacing: 0) {
-            snippetList
-            Rectangle()
-                .fill(DSColors.border)
-                .frame(width: 1)
-            snippetDetail
-        }
-    }
-
     private var snippetList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: DSSpacing.xxxs) {
-                    ForEach(filteredSnippets, id: \.id) { snippet in
-                        ModernSnippetRow(
-                            snippet: snippet,
-                            isSelected: selectedSnippetId == snippet.id,
-                            isHovered: hoveredSnippetId == snippet.id,
-                            isCopied: copiedSnippetId == snippet.id
-                        )
-                        .id(snippet.id)
-                        .onTapGesture(count: 2) {
-                            selectedSnippet = snippet
-                            selectedSnippetId = snippet.id
-                            copySnippetToClipboard(snippet)
+                LazyVStack(alignment: .leading, spacing: DSSpacing.xxxs) {
+                    ForEach(search.sections) { section in
+                        if section.id != .other || search.sections.count > 1 {
+                            Text(section.id.rawValue)
+                                .font(DSTypography.sectionHeader)
+                                .foregroundColor(DSColors.textSecondary)
+                                .padding(.horizontal, DSSpacing.md)
+                                .padding(.vertical, DSSpacing.xs)
                         }
-                        .onTapGesture {
-                            selectedSnippet = snippet
-                            selectedSnippetId = snippet.id
-                        }
-                        .onHover { isHovered in
-                            withAnimation(DSAnimation.easeOut) {
-                                if isHovered {
-                                    hoveredSnippetId = snippet.id
-                                } else if hoveredSnippetId == snippet.id {
-                                    hoveredSnippetId = nil
-                                }
-                            }
+                        ForEach(section.snippets) { snippet in
+                            QuickSearchRow(
+                                snippet: snippet,
+                                isSelected: search.selectedSnippet?.id == snippet.id,
+                                isFavorite: section.id == .favorites,
+                                onSelect: { search.select(snippet.id) },
+                                onInsert: {
+                                    if let current = search.results.first(where: { $0.id == snippet.id }) {
+                                        onInsert(current)
+                                    }
+                                },
+                                onToggleFavorite: { search.toggleFavorite(snippet.id) }
+                            )
+                            .id(snippet.id)
                         }
                     }
                 }
-                .padding(.horizontal, DSSpacing.sm)
-                .padding(.vertical, DSSpacing.sm)
+                .padding(DSSpacing.sm)
             }
-            .onChange(of: selectedSnippet) { newValue in
-                if let snippet = newValue, shouldScrollToSelection {
-                    withAnimation(DSAnimation.easeInOut) {
-                        proxy.scrollTo(snippet.id, anchor: .center)
-                    }
-                    shouldScrollToSelection = false
+            .onChange(of: search.selectedIndex) { _ in
+                if let id = search.selectedSnippet?.id {
+                    proxy.scrollTo(id)
                 }
             }
-            .onAppear {
-                if let id = selectedSnippet?.id {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
+            .onChange(of: search.query) { _ in
+                if let first = search.results.first {
+                    proxy.scrollTo(first.id)
                 }
             }
         }
@@ -275,41 +165,58 @@ struct ModernSnippetSearchView: View {
         .background(DSColors.surfaceSecondary)
     }
 
+    @ViewBuilder
     private var snippetDetail: some View {
-        VStack(spacing: 0) {
-            if let snippet = selectedSnippet {
-                ModernSnippetContent(
-                    snippet: snippet,
-                    category: nil
-                ) {
-                    copySnippetToClipboard(snippet)
-                }
-            } else {
-                SearchEmptyStateView()
-            }
+        if let snippet = search.selectedSnippet {
+            QuickSearchSnippetDetail(snippet: snippet, onInsert: insertSelection)
+                .frame(minWidth: 480)
+        } else {
+            SearchEmptyStateView()
+                .frame(minWidth: 480)
         }
-        .frame(minWidth: 480)
     }
 }
 
-// MARK: - Modern Snippet Row
-struct ModernSnippetRow: View {
+private struct QuickSearchRow: View {
     let snippet: Snippet
     let isSelected: Bool
-    let isHovered: Bool
-    let isCopied: Bool
+    let isFavorite: Bool
+    let onSelect: () -> Void
+    let onInsert: () -> Void
+    let onToggleFavorite: () -> Void
+    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: DSSpacing.md) {
-            snippetIcon
-            snippetInfo
-            Spacer()
-            copiedIndicator
+            HStack(spacing: DSSpacing.md) {
+                snippetIcon
+                snippetInfo
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2, perform: onInsert)
+            .onTapGesture(perform: onSelect)
+
+            Button(action: onToggleFavorite) {
+                Image(systemName: isFavorite ? "star.fill" : "star")
+                    .font(.system(size: DSIconSize.md))
+                    .foregroundColor(isFavorite ? DSColors.warning : DSColors.textTertiary)
+                    .frame(width: DSSpacing.xxl, height: DSSpacing.xxl)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isFavorite ? "Remove from Favorites" : "Add to Favorites")
+            .accessibilityLabel(isFavorite ? "Remove from Favorites" : "Add to Favorites")
         }
         .padding(.horizontal, DSSpacing.md)
         .padding(.vertical, DSSpacing.sm)
-        .background(backgroundStyle)
-        .overlay(overlayStyle)
+        .background(RoundedRectangle(cornerRadius: DSRadius.md).fill(backgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: DSRadius.md)
+                .stroke(isSelected ? DSColors.accent.opacity(0.4) : Color.clear, lineWidth: 2)
+                .allowsHitTesting(false)
+        )
+        .onHover { isHovered = $0 }
     }
 
     private var snippetIcon: some View {
@@ -328,7 +235,7 @@ struct ModernSnippetRow: View {
         VStack(alignment: .leading, spacing: DSSpacing.xxxs) {
             Text(snippet.command)
                 .font(DSTypography.label)
-                .foregroundColor(isSelected ? DSColors.textPrimary : DSColors.textPrimary)
+                .foregroundColor(DSColors.textPrimary)
                 .lineLimit(1)
 
             if let description = snippet.description, !description.isEmpty {
@@ -340,26 +247,6 @@ struct ModernSnippetRow: View {
         }
     }
 
-    private var copiedIndicator: some View {
-        Group {
-            if isCopied {
-                HStack(spacing: DSSpacing.xxs) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: DSIconSize.xs))
-                    Text("Inserted")
-                        .font(DSTypography.captionMedium)
-                }
-                .foregroundColor(DSColors.success)
-                .transition(.scale.combined(with: .opacity))
-            }
-        }
-    }
-
-    private var backgroundStyle: some View {
-        RoundedRectangle(cornerRadius: DSRadius.md)
-            .fill(backgroundColor)
-    }
-
     private var backgroundColor: Color {
         if isSelected {
             return DSColors.selectedBackground
@@ -367,242 +254,5 @@ struct ModernSnippetRow: View {
             return DSColors.hoverBackground
         }
         return Color.clear
-    }
-
-    private var overlayStyle: some View {
-        RoundedRectangle(cornerRadius: DSRadius.md)
-            .stroke(isSelected ? DSColors.accent.opacity(0.4) : Color.clear, lineWidth: isSelected ? 2 : 0)
-    }
-}
-
-// MARK: - Modern Snippet Content
-struct ModernSnippetContent: View {
-    let snippet: Snippet
-    let category: Category?
-    let onCopy: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            DSDivider()
-            content
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: DSSpacing.lg) {
-            snippetTitle
-            Spacer()
-            copyButton
-        }
-        .padding(.horizontal, DSSpacing.xxl)
-        .padding(.vertical, DSSpacing.xl)
-        .background(DSColors.windowBackground)
-    }
-
-    private var snippetTitle: some View {
-        VStack(alignment: .leading, spacing: DSSpacing.xs) {
-            Text(snippet.command)
-                .font(DSTypography.heading1)
-                .foregroundColor(DSColors.textPrimary)
-
-            HStack(spacing: DSSpacing.sm) {
-                if let category = category {
-                    HStack(spacing: DSSpacing.xxs) {
-                        Circle()
-                            .fill(DSColors.accent)
-                            .frame(width: 6, height: 6)
-                        Text(category.name)
-                            .font(DSTypography.caption)
-                            .foregroundColor(DSColors.textSecondary)
-                    }
-                }
-
-                if let description = snippet.description, !description.isEmpty {
-                    if category != nil {
-                        Circle()
-                            .fill(DSColors.textTertiary)
-                            .frame(width: 3, height: 3)
-                    }
-                    Text(description)
-                        .font(DSTypography.caption)
-                        .foregroundColor(DSColors.textSecondary)
-                        .lineLimit(2)
-                }
-            }
-        }
-    }
-
-    private var copyButton: some View {
-        Button(action: onCopy) {
-            HStack(spacing: DSSpacing.xs) {
-                Image(systemName: "text.insert")
-                    .font(.system(size: DSIconSize.sm))
-                Text("Insert")
-                    .font(DSTypography.label)
-            }
-        }
-        .buttonStyle(DSButtonStyle(.primary, size: .medium))
-        .onHover { isHovered in
-            if isHovered {
-                NSCursor.pointingHand.push()
-            } else {
-                NSCursor.pop()
-            }
-        }
-    }
-
-    private var content: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(snippet.content)
-                    .font(DSTypography.code)
-                    .foregroundColor(DSColors.textPrimary.opacity(0.9))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(DSSpacing.lg)
-                    .background(
-                        RoundedRectangle(cornerRadius: DSRadius.md)
-                            .fill(DSColors.surfaceSecondary)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DSRadius.md)
-                            .stroke(DSColors.borderSubtle, lineWidth: 1)
-                    )
-                    .padding(DSSpacing.xl)
-            }
-        }
-        .background(DSColors.textBackground)
-    }
-}
-
-// MARK: - Search Empty State View
-struct SearchEmptyStateView: View {
-    var body: some View {
-        VStack(spacing: DSSpacing.lg) {
-            ZStack {
-                Circle()
-                    .fill(DSColors.surfaceSecondary)
-                    .frame(width: 88, height: 88)
-
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 40))
-                    .foregroundColor(DSColors.textTertiary)
-            }
-
-            VStack(spacing: DSSpacing.sm) {
-                Text("No snippet selected")
-                    .font(DSTypography.heading2)
-                    .foregroundColor(DSColors.textPrimary)
-
-                Text("Select a snippet from the list or use arrow keys to navigate")
-                    .font(DSTypography.body)
-                    .foregroundColor(DSColors.textSecondary)
-                    .multilineTextAlignment(.center)
-            }
-
-            HStack(spacing: DSSpacing.lg) {
-                HStack(spacing: DSSpacing.xxs) {
-                    DSShortcutBadge(keys: ["Up"])
-                    DSShortcutBadge(keys: ["Down"])
-                }
-                Text("Navigate")
-                    .font(DSTypography.caption)
-                    .foregroundColor(DSColors.textTertiary)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DSColors.textBackground)
-    }
-}
-
-// MARK: - Modern Search TextField
-struct ModernSearchTextField: NSViewRepresentable {
-    @Binding var text: String
-    let placeholder: String
-    @Binding var isFocused: Bool
-    let onSubmit: () -> Void
-
-    func makeNSView(context: Context) -> NSTextField {
-        let textField = NSTextField()
-        textField.placeholderString = placeholder
-        textField.stringValue = text
-        textField.isBordered = false
-        textField.backgroundColor = .clear
-        textField.focusRingType = .none
-        textField.font = NSFont.systemFont(ofSize: 14)
-        textField.delegate = context.coordinator
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            if isFocused {
-                textField.window?.makeFirstResponder(textField)
-                textField.becomeFirstResponder()
-            }
-        }
-
-        return textField
-    }
-
-    func updateNSView(_ nsView: NSTextField, context: Context) {
-        if nsView.stringValue != text {
-            nsView.stringValue = text
-        }
-
-        if isFocused && nsView.window?.firstResponder !== nsView {
-            DispatchQueue.main.async {
-                nsView.window?.makeFirstResponder(nsView)
-                nsView.selectText(nil)
-                if let editor = nsView.currentEditor() {
-                    editor.selectedRange = NSRange(location: nsView.stringValue.count, length: 0)
-                }
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    class Coordinator: NSObject, NSTextFieldDelegate {
-        let parent: ModernSearchTextField
-
-        init(_ parent: ModernSearchTextField) {
-            self.parent = parent
-        }
-
-        func controlTextDidChange(_ obj: Notification) {
-            guard let textField = obj.object as? NSTextField else { return }
-            parent.text = textField.stringValue
-        }
-
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                parent.onSubmit()
-                return true
-            } else if commandSelector == #selector(NSResponder.moveDown(_:)) {
-                NotificationCenter.default.post(name: NSNotification.Name("MoveDownInSnippetList"), object: nil)
-                return true
-            } else if commandSelector == #selector(NSResponder.moveUp(_:)) {
-                NotificationCenter.default.post(name: NSNotification.Name("MoveUpInSnippetList"), object: nil)
-                return true
-            } else if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                SnippetSearchWindowController.shared?.window?.close()
-                SnippetSearchWindowController.returnToPreviousApp()
-                return true
-            } else if commandSelector == #selector(NSResponder.insertTab(_:)) {
-                NotificationCenter.default.post(name: NSNotification.Name("MoveDownInSnippetList"), object: nil)
-                return true
-            } else if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
-                NotificationCenter.default.post(name: NSNotification.Name("MoveUpInSnippetList"), object: nil)
-                return true
-            }
-            return false
-        }
-    }
-}
-
-// Preview
-struct ModernSnippetSearchView_Previews: PreviewProvider {
-    static var previews: some View {
-        ModernSnippetSearchView()
     }
 }

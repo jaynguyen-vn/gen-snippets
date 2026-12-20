@@ -2,6 +2,7 @@ import SwiftUI
 import ServiceManagement
 import AppKit
 import Sparkle
+import Combine
 
 @main
 struct GenSnippetsApp: App {
@@ -19,11 +20,11 @@ struct GenSnippetsApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .onAppear {
-                    // Start text monitoring service
-                    TextReplacementService.shared.startMonitoring()
-                }
+            if RuntimeEnvironment.isRunningTests {
+                EmptyView()
+            } else {
+                ContentView()
+            }
         }
         .windowStyle(HiddenTitleBarWindowStyle())
         .commands {
@@ -57,6 +58,7 @@ struct GenSnippetsApp: App {
 // AppDelegate to handle menu bar item for macOS 11 compatibility
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
+    private var pauseObserver: AnyCancellable?
     private var popover: NSPopover?
     private var dockMenu: NSMenu?
     private var shouldTerminate = false
@@ -99,6 +101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !RuntimeEnvironment.isRunningTests else { return }
         // Check accessibility permissions — suppress alert in background mode to avoid
         // a random dialog appearing during boot
         if !isRunningInBackground {
@@ -144,7 +147,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
             }
         }
         
-        // Always start monitoring for text commands
+        ExpansionPreferences.shared.start()
         TextReplacementService.shared.startMonitoring()
 
         // Load snippets directly from storage so text replacement works immediately,
@@ -155,10 +158,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
 
         // Sweep RichContent files no longer referenced by any snippet (e.g. left behind by a
         // failed delete or interrupted import). Off the main thread — this walks a directory.
-        let validSnippetIds = Set(snippets.map { $0.id })
-        DispatchQueue.global(qos: .utility).async {
-            RichContentService.shared.cleanupOrphanedContent(validSnippetIds: validSnippetIds)
+        if LocalStorageService.shared.isLibraryAvailable {
+            let referencedPaths = Set(snippets.flatMap { $0.allRichContentItems.map(\.data) })
+            let launchTime = Date()
+            DispatchQueue.global(qos: .utility).async {
+                RichContentService.shared.cleanupOrphanedContent(keeping: referencedPaths, before: launchTime)
+            }
         }
+        AutomaticBackupService.shared.start()
 
 
         // Setup global hotkey for snippet search
@@ -282,7 +289,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
 
     @objc private func showDockIcon() {
-        let wasBackgroundSinceLaunch = isRunningInBackground
         isRunningInBackground = false
         NSApplication.shared.setActivationPolicy(.regular)
 
@@ -447,6 +453,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
     
     func applicationDidBecomeActive(_ notification: Notification) {
+        guard !RuntimeEnvironment.isRunningTests else { return }
         // Ensure main window is captured (fallback if initial 0.5s delay was too early)
         if mainWindow == nil {
             captureMainWindow()
@@ -495,7 +502,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         
         if let button = statusItem?.button {
-            button.image = NSImage(systemSymbolName: "repeat", accessibilityDescription: "GenSnippets")
+            pauseObserver = ExpansionPreferences.shared.$pausedUntil
+                .receive(on: DispatchQueue.main)
+                .sink { [weak button] until in
+                    button?.image = NSImage(systemSymbolName: until == nil ? "repeat" : "pause.circle",
+                                            accessibilityDescription: until == nil ? "GenSnippets" : "GenSnippets paused")
+                }
             button.action = #selector(togglePopover)
             button.target = self
         }
@@ -601,13 +613,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !RuntimeEnvironment.isRunningTests else { return }
         // Save all pending data before terminating (including Sparkle updates)
         LocalStorageService.shared.forceSave()
         UsageTracker.shared.forceSave()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if shouldTerminate {
+        if shouldTerminate || RuntimeEnvironment.isRunningTests {
             return .terminateNow
         }
         NotificationCenter.default.post(name: NSNotification.Name("ShowQuitDialog"), object: nil)
@@ -615,6 +628,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDele
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        guard !RuntimeEnvironment.isRunningTests else { return }
         // Detect login item launch → start in background mode immediately
         // This must happen BEFORE WindowGroup creates its window
         if shouldStartInBackground() {

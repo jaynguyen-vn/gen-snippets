@@ -42,7 +42,12 @@ struct MenuBarView: View {
             .padding(.top, 12)
             
             Divider()
-            
+
+            ExpansionPauseRow()
+                .padding(.horizontal, DSSpacing.lg)
+
+            Divider()
+
             // Info Section
             VStack(spacing: 0) {
                 // Total Snippets
@@ -87,7 +92,7 @@ struct MenuBarView: View {
             
             Divider()
             
-            // Clear All Data button
+            // Clear Library button
             Button(action: {
                 showClearDataAlert = true
             }) {
@@ -95,7 +100,7 @@ struct MenuBarView: View {
                     Image(systemName: "trash")
                         .frame(width: 20)
                         .foregroundColor(.red)
-                    Text("Clear All Data")
+                    Text("Clear Library")
                         .foregroundColor(.red)
                     Spacer()
                 }
@@ -105,6 +110,7 @@ struct MenuBarView: View {
             }
             .buttonStyle(PlainButtonStyle())
             .padding(.bottom, 8)
+            .disabled(!LocalStorageService.shared.isLibraryAvailable)
         }
         .frame(maxWidth: .infinity)
         .background(VisualEffectBackground())
@@ -114,8 +120,8 @@ struct MenuBarView: View {
         }
         .alert(isPresented: $showClearDataAlert) {
             Alert(
-                title: Text("Clear All Data"),
-                message: Text("Are you sure you want to delete all snippets and categories? This action cannot be undone."),
+                title: Text("Clear Library"),
+                message: Text("Remove all snippets and categories? Local backups will be kept. Unused attachment files are removed at the next launch."),
                 primaryButton: .destructive(Text("Clear All")) {
                     clearAllData()
                 },
@@ -142,7 +148,47 @@ struct MenuBarView: View {
         NotificationCenter.default.post(name: NSNotification.Name("ClosePopover"), object: nil)
         
         // Show notification
-        NotificationCenter.default.post(name: NSNotification.Name("ShowToast"), object: ["message": "All data has been cleared", "type": "success"])
+        NotificationCenter.default.post(name: NSNotification.Name("ShowToast"), object: ["message": "Library cleared", "type": "success"])
+    }
+}
+
+// Also available in Settings when the menu bar icon is hidden.
+struct ExpansionPauseRow: View {
+    @ObservedObject private var preferences = ExpansionPreferences.shared
+
+    var body: some View {
+        HStack {
+            Image(systemName: preferences.pausedUntil == nil ? "keyboard" : "pause.circle.fill")
+                .foregroundColor(preferences.pausedUntil == nil ? DSColors.textSecondary : DSColors.warning)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: DSSpacing.xxxs) {
+                Text("Automatic Expansion")
+                    .font(DSTypography.label)
+                if let deadline = preferences.pausedUntil {
+                    Group {
+                        if deadline == .distantFuture {
+                            Text("Paused until resumed")
+                        } else {
+                            Text("Paused until \(deadline, style: .time)")
+                        }
+                    }
+                    .font(DSTypography.bodySmall)
+                    .foregroundColor(DSColors.textSecondary)
+                }
+            }
+            Spacer()
+            if preferences.pausedUntil == nil {
+                Menu("Pause") {
+                    Button("For 5 Minutes") { preferences.pause(until: Date().addingTimeInterval(5 * 60)) }
+                    Button("For 30 Minutes") { preferences.pause(until: Date().addingTimeInterval(30 * 60)) }
+                    Button("Until Resumed") { preferences.pause() }
+                }
+                .fixedSize()
+            } else {
+                Button("Resume") { preferences.resume() }
+                    .buttonStyle(DSButtonStyle(.secondary, size: .small))
+            }
+        }
     }
 }
 

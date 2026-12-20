@@ -56,7 +56,7 @@ struct Snippet: Identifiable, Codable, Equatable {
     let command: String
     let content: String
     let description: String?
-    let categoryId: String?
+    var categoryId: String?
     let userId: String?
     let isDeleted: Bool?
     let createdAt: String?

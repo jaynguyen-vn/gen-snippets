@@ -165,7 +165,6 @@ class UsageTracker: ObservableObject {
                 self._storage[snippetCommand] = newUsage
             }
 
-            let count = self._storage[snippetCommand]?.usageCount ?? 0
             let snapshot = self._storage
             self.pendingSave = true
 
@@ -178,7 +177,6 @@ class UsageTracker: ObservableObject {
                 self.scheduleSave()
             }
 
-            print("[UsageTracker] 📊 Recorded usage for command '\(snippetCommand)', total: \(count)")
         }
     }
 

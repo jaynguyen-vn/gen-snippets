@@ -3,8 +3,25 @@ import SwiftUI
 struct ContentView: View {
     @State private var isQuitting = false
     
+    @State private var needsRecovery = !LocalStorageService.shared.isLibraryAvailable
+    @State private var showRestore = false
+
     var body: some View {
-        ThreeColumnView()
+        Group {
+            if needsRecovery {
+                VStack(spacing: DSSpacing.lg) {
+                    Label("Library could not be loaded", systemImage: "exclamationmark.triangle")
+                        .font(DSTypography.heading1)
+                    Text("Editing and file cleanup are paused to protect your data. Restore a backup to continue.")
+                    Button("Backup & Restore…") { showRestore = true }
+                }
+                .sheet(isPresented: $showRestore, onDismiss: {
+                    needsRecovery = !LocalStorageService.shared.isLibraryAvailable
+                }) { ExportImportView() }
+            } else {
+                ThreeColumnView()
+            }
+        }
             .frame(minWidth: 780, idealWidth: 1100, minHeight: 550, idealHeight: 700)
         // Replace modern alert with custom alert sheet for macOS 11.5 compatibility
         .sheet(isPresented: $isQuitting) {

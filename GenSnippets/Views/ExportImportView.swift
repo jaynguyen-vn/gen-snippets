@@ -1,221 +1,251 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
 struct ExportImportView: View {
-    @Environment(\.presentationMode) var presentationMode
-    @State private var alertType: AlertType = .none
-    @State private var errorMessage = ""
-    @State private var exportedFileURL: URL?
-    @State private var successMessage = ""
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject private var backups = AutomaticBackupService.shared
+  @State private var activity: String?
+  @State private var dialog: Dialog?
 
-    private let localStorageService = LocalStorageService.shared
+  private enum Dialog: Identifiable {
+    case exported(URL)
+    case confirm(BackupHistory.Preview)
+    case noSafetyCopy(BackupHistory.Preview, String)
+    case restored(String)
+    case failed(String)
 
-    enum AlertType {
-        case none
-        case exportSuccess
-        case importSuccess
-        case error
+    var id: String {
+      switch self {
+      case .exported: return "exported"
+      case .confirm: return "confirm"
+      case .noSafetyCopy: return "noSafetyCopy"
+      case .restored: return "restored"
+      case .failed: return "failed"
+      }
     }
+  }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("Data Management")
-                    .font(DSTypography.displaySmall)
-                    .foregroundColor(DSColors.textPrimary)
-
-                Spacer()
-
-                DSCloseButton {
-                    presentationMode.wrappedValue.dismiss()
-                }
-            }
-            .padding(.horizontal, DSSpacing.xxl)
-            .padding(.vertical, DSSpacing.xl)
-
-            DSDivider()
-                .padding(.horizontal, DSSpacing.lg)
-
-            // Content
-            VStack(spacing: DSSpacing.xxl) {
-                // Export Section
-                DataActionCard(
-                    icon: "square.and.arrow.up",
-                    iconColor: DSColors.info,
-                    title: "Export Data",
-                    description: "Export all your categories and snippets to a JSON file for backup or transfer.",
-                    buttonTitle: "Export to File",
-                    buttonAction: exportData
-                )
-
-                // Import Section
-                DataActionCard(
-                    icon: "square.and.arrow.down",
-                    iconColor: DSColors.success,
-                    title: "Import Data",
-                    description: "Import categories and snippets from a previously exported JSON file.",
-                    buttonTitle: "Import from File",
-                    buttonAction: importData
-                )
-
-                Spacer()
-            }
-            .padding(.horizontal, DSSpacing.xxl)
-            .padding(.vertical, DSSpacing.xl)
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text("Backup & Restore")
+          .font(DSTypography.displaySmall)
+        Spacer()
+        if let progress = activity ?? (backups.isChecking ? "Checking backups…" : nil) {
+          ProgressView().controlSize(.small).accessibilityHidden(true)
+          Text(progress).font(DSTypography.bodySmall).foregroundColor(DSColors.textSecondary)
         }
-        .frame(width: 520, height: 420)
-        .background(DSColors.windowBackground)
-        .alert(isPresented: .constant(alertType != .none)) {
-            switch alertType {
-            case .exportSuccess:
-                return Alert(
-                    title: Text("Export Successful"),
-                    message: Text("Your data has been exported successfully to:\n\(exportedFileURL?.lastPathComponent ?? "")"),
-                    primaryButton: .default(Text("Open in Finder")) {
-                        if let url = exportedFileURL {
-                            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: url.deletingLastPathComponent().path)
-                        }
-                        alertType = .none
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                            presentationMode.wrappedValue.dismiss()
-                        }
-                    },
-                    secondaryButton: .default(Text("OK")) {
-                        alertType = .none
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                )
-            case .importSuccess:
-                return Alert(
-                    title: Text("Import Successful"),
-                    message: Text(successMessage),
-                    dismissButton: .default(Text("OK")) {
-                        alertType = .none
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                )
-            case .error:
-                return Alert(
-                    title: Text("Error"),
-                    message: Text(errorMessage),
-                    dismissButton: .default(Text("OK")) {
-                        alertType = .none
-                    }
-                )
-            case .none:
-                return Alert(title: Text(""))
-            }
+        Button("Done") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+          .disabled(activity != nil)
+      }
+      .padding(.horizontal, DSSpacing.xxl)
+      .padding(.vertical, DSSpacing.xl)
+
+      DSDivider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: DSSpacing.lg) {
+          localBackups
+          DSDivider()
+          actionRow(
+            "Export Backup", icon: "square.and.arrow.up",
+            description: "Save all categories, snippets and attachments to a JSON file.",
+            button: "Export to File…", action: exportBackup
+          )
+          DSDivider()
+          actionRow(
+            "Restore from File", icon: "square.and.arrow.down",
+            description: "Review a JSON backup before replacing your entire library.",
+            button: "Choose File…", action: chooseBackup
+          )
         }
+        .padding(DSSpacing.xxl)
+        .disabled(activity != nil || backups.isChecking)
+      }
     }
+    .frame(width: 560, height: 460)
+    .background(DSColors.windowBackground)
+    .interactiveDismissDisabled(activity != nil)
+    .onAppear { backups.refresh() }
+    .alert(item: $dialog, content: alert)
+  }
 
-    private func exportData() {
-        if let fileURL = localStorageService.exportData() {
-            let savePanel = NSSavePanel()
-            savePanel.allowedContentTypes = [.json]
-            let dateFormatter = DateFormatter()
-            dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            savePanel.nameFieldStringValue = "GenSnippets_Export_\(dateFormatter.string(from: Date())).json"
-            savePanel.message = "Choose location to save your GenSnippets data"
-
-            if savePanel.runModal() == .OK, let destinationURL = savePanel.url {
-                do {
-                    let data = try Data(contentsOf: fileURL)
-                    try data.write(to: destinationURL)
-                    exportedFileURL = destinationURL
-                    try? FileManager.default.removeItem(at: fileURL)
-                    alertType = .exportSuccess
-                } catch {
-                    errorMessage = "Failed to save export file: \(error.localizedDescription)"
-                    alertType = .error
-                }
+  private var localBackups: some View {
+    let versions = backups.status.versions
+    let directory = backups.history.directory
+    return VStack(alignment: .leading, spacing: DSSpacing.md) {
+      Toggle("Daily Backups", isOn: Binding(get: { backups.isEnabled }, set: { backups.setEnabled($0) }))
+        .font(DSTypography.heading2)
+        .toggleStyle(.switch)
+      Text("GenSnippets keeps the latest \(BackupHistory.limit) daily and pre-restore backups on this Mac.")
+        .font(DSTypography.body)
+        .foregroundColor(DSColors.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      HStack {
+        if let latest = versions.first {
+          Text("Last backup: \(latest.date.formatted(date: .abbreviated, time: .shortened))")
+            .font(DSTypography.label)
+          Spacer()
+          Menu("Restore Version…") {
+            ForEach(versions) { version in
+              let date = version.date.formatted(date: .abbreviated, time: .standard)
+              let type = version.kind == .daily ? "Daily" : "Before restore"
+              Button("\(date) · \(type)") { preview(version.url) }
             }
+          }
+          .fixedSize()
         } else {
-            errorMessage = "Failed to export data"
-            alertType = .error
+          Text("No local backups yet.").font(DSTypography.label)
         }
+      }
+      HStack {
+        Text((directory.path as NSString).abbreviatingWithTildeInPath)
+          .font(DSTypography.bodySmall)
+          .foregroundColor(DSColors.textSecondary)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer()
+        if let latest = versions.first {
+          Button("Show in Finder") { reveal(latest.url) }
+            .buttonStyle(.link)
+            .fixedSize()
+        }
+      }
+      if let error = backups.status.error {
+        HStack {
+          Label("Local backup error. \(error)", systemImage: "exclamationmark.triangle")
+            .font(DSTypography.body)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          Button("Retry") { backups.refresh() }
+        }
+        .padding(DSSpacing.md)
+        .background(DSColors.errorBackground)
+        .cornerRadius(DSRadius.md)
+      }
     }
+  }
 
-    private func importData() {
-        let openPanel = NSOpenPanel()
-        openPanel.allowedContentTypes = [.json]
-        openPanel.allowsMultipleSelection = false
-        openPanel.message = "Select GenSnippets export file to import"
-
-        if openPanel.runModal() == .OK, let fileURL = openPanel.url {
-            if localStorageService.importData(from: fileURL) {
-                let categories = localStorageService.loadCategories()
-                let snippets = localStorageService.loadSnippets()
-                successMessage = "Successfully imported:\n\(categories.count) categories\n\(snippets.count) snippets"
-                NotificationCenter.default.post(name: NSNotification.Name("RefreshData"), object: nil)
-                alertType = .importSuccess
-            } else {
-                errorMessage = "Failed to import data. Please check the file format."
-                alertType = .error
-            }
-        }
+  private func actionRow(
+    _ title: String, icon: String, description: String, button: String, action: @escaping () -> Void
+  ) -> some View {
+    HStack(spacing: DSSpacing.lg) {
+      Image(systemName: icon)
+        .font(.system(size: DSIconSize.lg))
+        .foregroundColor(DSColors.accent)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: DSSpacing.xs) {
+        Text(title).font(DSTypography.heading2)
+        Text(description)
+          .font(DSTypography.body)
+          .foregroundColor(DSColors.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer()
+      Button(button, action: action).fixedSize()
     }
-}
+  }
 
-// MARK: - Data Action Card
-struct DataActionCard: View {
-    let icon: String
-    let iconColor: Color
-    let title: String
-    let description: String
-    let buttonTitle: String
-    let buttonAction: () -> Void
+  private func alert(_ dialog: Dialog) -> Alert {
+    switch dialog {
+    case .exported(let url):
+      return Alert(
+        title: Text("Backup Saved"), message: Text(url.lastPathComponent),
+        primaryButton: .default(Text("OK")),
+        secondaryButton: .default(Text("Show in Finder")) { reveal(url) }
+      )
+    case .confirm(let preview):
+      let data = preview.data
+      let current = counts(preview.currentCategories, preview.currentSnippets)
+      let replacement = counts(data.categories.count, data.snippets.count)
+      let date = data.exportDate.formatted(date: .abbreviated, time: .standard)
+      let message = """
+      Current library: \(current)
+      Backup: \(replacement)
+      \(preview.fileName) · \(date)
 
-    @State private var isHovered = false
-
-    var body: some View {
-        HStack(spacing: DSSpacing.lg) {
-            // Icon
-            ZStack {
-                RoundedRectangle(cornerRadius: DSRadius.md)
-                    .fill(iconColor.opacity(0.12))
-                    .frame(width: 56, height: 56)
-
-                Image(systemName: icon)
-                    .font(.system(size: DSIconSize.xl))
-                    .foregroundColor(iconColor)
-            }
-
-            // Content
-            VStack(alignment: .leading, spacing: DSSpacing.xs) {
-                Text(title)
-                    .font(DSTypography.heading2)
-                    .foregroundColor(DSColors.textPrimary)
-
-                Text(description)
-                    .font(DSTypography.body)
-                    .foregroundColor(DSColors.textSecondary)
-                    .lineLimit(2)
-            }
-
-            Spacer()
-
-            // Button
-            Button(action: buttonAction) {
-                Text(buttonTitle)
-            }
-            .buttonStyle(DSButtonStyle(.primary, size: .medium))
-            .focusable(false)
-        }
-        .padding(DSSpacing.lg)
-        .background(
-            RoundedRectangle(cornerRadius: DSRadius.lg)
-                .fill(isHovered ? DSColors.hoverBackground : DSColors.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DSRadius.lg)
-                .stroke(DSColors.borderSubtle, lineWidth: 1)
-        )
-        .onHover { hovering in
-            withAnimation(DSAnimation.easeOut) {
-                isHovered = hovering
-            }
-        }
+      This replaces all categories, snippets and attachments. GenSnippets will first save a local copy of any current data.
+      """
+      return Alert(
+        title: Text("Replace Your Library?"), message: Text(message),
+        primaryButton: .cancel(),
+        secondaryButton: .destructive(Text("Replace Library")) { restore(preview) }
+      )
+    case .noSafetyCopy(let preview, let reason):
+      return Alert(
+        title: Text("Restore Without a Safety Copy?"),
+        message: Text("\(reason)\n\nNo safety copy was saved. If you continue, current changes may be lost permanently."),
+        primaryButton: .cancel(),
+        secondaryButton: .destructive(Text("Restore Without Copy")) { restore(preview, withoutSafetyCopy: true) }
+      )
+    case .restored(let result):
+      return Alert(title: Text("Library Restored"), message: Text(result), dismissButton: .default(Text("OK")))
+    case .failed(let message):
+      return Alert(title: Text("Operation Failed"), message: Text(message), dismissButton: .default(Text("OK")))
     }
+  }
+
+  private func counts(_ categories: Int, _ snippets: Int) -> String {
+    let category = categories == 1 ? "category" : "categories"
+    let snippet = snippets == 1 ? "snippet" : "snippets"
+    return "\(categories) \(category), \(snippets) \(snippet)"
+  }
+
+  private func exportBackup() {
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.json]
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+    panel.nameFieldStringValue = "GenSnippets_Export_\(formatter.string(from: Date())).json"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    perform("Exporting…") {
+      try await backups.history.export(to: url)
+      return .exported(url)
+    }
+  }
+
+  private func chooseBackup() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.json]
+    panel.allowsMultipleSelection = false
+    panel.prompt = "Review Backup"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    preview(url)
+  }
+
+  private func preview(_ url: URL) {
+    perform("Reading backup…") {
+      .confirm(try await backups.history.preview(from: url))
+    }
+  }
+
+  private func restore(_ preview: BackupHistory.Preview, withoutSafetyCopy: Bool = false) {
+    perform("Restoring…") {
+      do {
+        try await backups.restore(preview, withoutSafetyCopy: withoutSafetyCopy)
+        return .restored(counts(preview.data.categories.count, preview.data.snippets.count))
+      } catch let error as BackupHistory.SafetyCopyFailure {
+        return .noSafetyCopy(preview, error.localizedDescription)
+      }
+    }
+  }
+
+  private func perform(_ label: String, work: @escaping @MainActor () async throws -> Dialog) {
+    guard activity == nil else { return }
+    activity = label
+    Task {
+      defer { activity = nil }
+      do {
+        dialog = try await work()
+      } catch {
+        dialog = .failed(error.localizedDescription)
+      }
+    }
+  }
+
+  private func reveal(_ url: URL) {
+    NSWorkspace.shared.activateFileViewerSelecting([url])
+  }
 }

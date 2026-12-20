@@ -158,8 +158,13 @@ struct ThreeColumnView: View {
             categoryViewModel.fetchCategories()
             snippetsViewModel.fetchSnippets()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RefreshData"))) { _ in
-            // Refresh data after import
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("RefreshData"))) { notification in
+            if notification.userInfo?["fullRestore"] as? Bool == true {
+                selectedSnippet = nil
+                selectedSnippetIds.removeAll()
+                isMultiSelectMode = false
+                categoryViewModel.selectedCategory = nil
+            }
             categoryViewModel.fetchCategories()
             snippetsViewModel.fetchSnippets()
         }
@@ -171,7 +176,7 @@ struct ThreeColumnView: View {
             snippetsViewModel.fetchSnippets()
             
             // Show toast notification
-            currentToast = Toast(type: .success, message: "All data has been cleared", duration: 2.0)
+            currentToast = Toast(type: .success, message: "Library cleared", duration: 2.0)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ShowSettings"))) { _ in
             showSettingsSheet = true
@@ -289,7 +294,7 @@ struct ThreeColumnView: View {
                         if let sel = selectedSnippet, sel.categoryId == category.id {
                             selectedSnippet = nil
                         }
-                        currentToast = Toast(type: .success, message: "Category and its snippets deleted", duration: 2.0)
+                        currentToast = Toast(type: .success, message: "Category deleted. Snippets moved to Uncategory.", duration: 2.0)
                     },
                     secondaryButton: .cancel()
                 )
@@ -762,18 +767,23 @@ struct ThreeColumnView: View {
     }
     
     private func duplicateSnippet(_ snippet: Snippet) {
-        let duplicatedCommand = "\(snippet.command) (copy)"
-        snippetsViewModel.createSnippet(
-            command: duplicatedCommand,
-            content: snippet.content,
-            description: snippet.description.map { "\($0) (copy)" },
-            categoryId: snippet.categoryId
-        )
-        
-        // Show success toast
-        currentToast = Toast(type: .success, message: "Snippet duplicated successfully", duration: 2.0)
+        let service = ShareService.shared
+        do {
+            let data = try service.exportSnippets([snippet.id])
+            let command = service.generateUniqueCommand(snippet.command)
+            let result = try service.importWithResolutions(
+                shareData: data, resolutions: [snippet.command: .rename(newCommand: command)],
+                targetCategoryId: snippet.categoryId ?? "uncategory"
+            )
+            guard result.hasChanges else { return }
+            snippetsViewModel.fetchSnippets()
+            selectedSnippet = snippetsViewModel.snippets.first { $0.command == command }
+            currentToast = Toast(type: .success, message: "Snippet duplicated", duration: 2.0)
+        } catch {
+            currentToast = Toast(type: .error, message: error.localizedDescription, duration: 4.0)
+        }
     }
-    
+
     private func copySnippetToClipboard(_ snippet: Snippet) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -811,6 +821,7 @@ struct ThreeColumnView: View {
         cleanupKeyboardShortcuts()
 
         keyboardEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
+            guard !showExportImportSheet, !showShareImportSheet, !ExpansionPreferences.shared.searchVisible else { return event }
             // Command+N for new snippet
             if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "n" {
                 showAddSnippetSheet = true

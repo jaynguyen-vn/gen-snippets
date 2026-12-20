@@ -1,131 +1,120 @@
 import AppKit
+import Combine
 import SwiftUI
 
-extension NSView {
-    func firstResponder<T: NSView>(ofType type: T.Type) -> T? {
-        if let view = self as? T {
-            return view
-        }
-        for subview in subviews {
-            if let found = subview.firstResponder(ofType: type) {
-                return found
-            }
-        }
-        return nil
+/// The engine can still be preparing an insertion when another nonactivating panel
+/// opens. In that case even a matching frontmost PID no longer describes the target.
+final class QuickSearchSession {
+    enum ReturnAction {
+        case verifyTarget, activateTarget, cancel
+    }
+
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isValid: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    static func returnAction(frontmost: pid_t?, target: pid_t, own: pid_t) -> ReturnAction {
+        if frontmost == target { return .verifyTarget }
+        if frontmost == own { return .activateTarget }
+        return .cancel
     }
 }
 
-class SnippetSearchWindowController: NSWindowController, NSWindowDelegate {
-    static var shared: SnippetSearchWindowController?
-    private static var previousApp: NSRunningApplication?
+final class SnippetSearchWindowController: NSWindowController, NSWindowDelegate {
+    private static var shared: SnippetSearchWindowController?
+    private static var lastSession: QuickSearchSession?
+    private static var pendingActivation: AnyCancellable?
+    private var target: ExpansionTarget?
+    private var focusMatches: (() -> Bool)?
 
-    convenience init() {
-        let hostingController = NSHostingController(rootView: ModernSnippetSearchView())
-
-        // Use NSPanel with nonactivatingPanel to avoid activating the app
-        // This allows the search window to appear without showing the main window
+    private convenience init(target: ExpansionTarget?) {
         let panel = NSPanel(
-            contentViewController: hostingController
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 600),
+            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel, .utilityWindow],
+            backing: .buffered,
+            defer: false
         )
-
-        panel.title = "Snippet Search"
-        panel.titlebarAppearsTransparent = false
-        // nonactivatingPanel allows the panel to become key without activating the app
-        panel.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel, .utilityWindow]
-        panel.setContentSize(NSSize(width: 860, height: 580))
-        panel.minSize = NSSize(width: 800, height: 500)
-
         self.init(window: panel)
-
-        // Set window delegate
+        self.target = target
+        focusMatches = target?.captureFocus()
+        let view = ModernSnippetSearchView(
+            onInsert: { [weak self] snippet in self?.dismiss(inserting: snippet) },
+            onCancel: { [weak self] in self?.dismiss() }
+        )
+        panel.contentViewController = NSHostingController(rootView: view)
+        panel.title = "Snippet Search"
+        panel.minSize = NSSize(width: 800, height: 500)
         panel.delegate = self
-
-        // Center the window on screen
         panel.center()
-
-        // Set window level to floating and make it appear above all apps
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
-
-        // Allow the panel to become key window even when app is not active
         panel.becomesKeyOnlyIfNeeded = false
-
-        // Store the shared instance (only if not already set)
-        if SnippetSearchWindowController.shared == nil {
-            SnippetSearchWindowController.shared = self
-        }
     }
-    
+
     static func showSearchWindow() {
-        // Save the currently active app before showing our panel
-        previousApp = NSWorkspace.shared.frontmostApplication
-
-        // Clean up any orphaned shared instance if its window is gone
-        if let existingShared = shared, existingShared.window == nil {
-            shared = nil
+        if let panel = shared?.window, panel.isVisible {
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            return
         }
 
-        // Helper to hide non-panel windows when in background mode
-        // Re-reads isRunningInBackground each call to avoid stale captures
-        let hideMainWindowsIfNeeded = {
-            let isInBackground = (NSApp.delegate as? AppDelegate)?.isRunningInBackground ?? false
-            if isInBackground {
-                for window in NSApplication.shared.windows {
-                    if !(window is NSPanel) && window.className != "NSStatusBarWindow" {
-                        window.orderOut(nil)
-                    }
-                }
-            }
-        }
-
-        // Hide any main windows that might have appeared
+        pendingActivation = nil
+        lastSession?.cancel()
+        let session = QuickSearchSession()
+        lastSession = session
+        let target = ExpansionTarget.capture()?.withInputGuard { session.isValid }
+        ExpansionPreferences.shared.searchVisible = true
         hideMainWindowsIfNeeded()
-
-        if let existingPanel = shared?.window as? NSPanel {
-            // If panel already exists, bring it to front without activating the app
-            existingPanel.orderFrontRegardless()
-            existingPanel.makeKey()
-
-            // Force focus to the text field and ensure main windows stay hidden
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                hideMainWindowsIfNeeded()
-                if let contentView = existingPanel.contentView,
-                   let textField = contentView.firstResponder(ofType: NSTextField.self) {
-                    existingPanel.makeFirstResponder(textField)
-                }
-            }
-        } else {
-            // Create new panel
-            let controller = SnippetSearchWindowController()
-            if let panel = controller.window as? NSPanel {
-                panel.orderFrontRegardless()
-                panel.makeKey()
-
-                // Ensure main windows stay hidden after panel creation
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    hideMainWindowsIfNeeded()
-                }
-            } else {
-                controller.showWindow(nil)
-            }
+        let controller = SnippetSearchWindowController(target: target)
+        shared = controller
+        controller.window?.orderFrontRegardless()
+        controller.window?.makeKey()
+        DispatchQueue.main.async {
+            guard shared === controller else { return }
+            hideMainWindowsIfNeeded()
         }
     }
-    
-    static func returnToPreviousApp() {
-        if let app = previousApp, app != NSRunningApplication.current {
-            app.activate(options: .activateIgnoringOtherApps)
+
+    private static func hideMainWindowsIfNeeded() {
+        guard (NSApp.delegate as? AppDelegate)?.isRunningInBackground == true else { return }
+        for window in NSApp.windows where !(window is NSPanel) && window.className != "NSStatusBarWindow" {
+            window.orderOut(nil)
         }
-        previousApp = nil
     }
-    
+
+    private func dismiss(inserting snippet: Snippet? = nil) {
+        guard Self.shared === self, let panel = window, panel.isKeyWindow else { return }
+        panel.close()
+        guard let target = target, !target.application.isTerminated else { return }
+
+        let verifyFocus = focusMatches
+        Self.pendingActivation = target.returnFromPanel { returned in
+            guard returned, let snippet, verifyFocus?() == true else { return }
+            TextReplacementService.shared.insertSnippetDirectly(snippet, target: target)
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard Self.shared === self else { return }
+        window?.close()
+    }
+
     func windowWillClose(_ notification: Notification) {
-        // Clean up the shared reference when window closes
-        if SnippetSearchWindowController.shared === self {
-            SnippetSearchWindowController.shared = nil
-        }
-
-        // Ensure window delegate is cleared
-        self.window?.delegate = nil
+        window?.delegate = nil
+        guard Self.shared === self else { return }
+        Self.shared = nil
+        ExpansionPreferences.shared.searchVisible = false
     }
 }

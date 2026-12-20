@@ -20,6 +20,8 @@ struct AddSnippetSheet: View {
     private let inlineController = InlineRichTextController()
 
     var body: some View {
+        let validation = commandValidation
+        let canCreate = validation.canSave && isContentValid && !isCreating
         VStack(spacing: 0) {
             // Header
             HStack {
@@ -64,9 +66,7 @@ struct AddSnippetSheet: View {
                             errorMessage = ""
                         }
 
-                        Text("This text will trigger the snippet replacement")
-                            .font(DSTypography.caption)
-                            .foregroundColor(DSColors.textTertiary)
+                        CommandFeedback(validation: validation)
                     }
 
                     // Content: inline rich-text document + optional file/link attachments
@@ -154,8 +154,8 @@ struct AddSnippetSheet: View {
                 }
                 .buttonStyle(DSButtonStyle(.primary))
                 .keyboardShortcut(.return)
-                .disabled(command.isEmpty || !isContentValid || isCreating)
-                .opacity((command.isEmpty || !isContentValid || isCreating) ? 0.6 : 1)
+                .disabled(!canCreate)
+                .opacity(canCreate ? 1 : 0.6)
             }
             .padding(.horizontal, DSSpacing.xxl)
             .padding(.vertical, DSSpacing.lg)
@@ -167,6 +167,10 @@ struct AddSnippetSheet: View {
 
     // MARK: - Validation
 
+    private var commandValidation: CommandValidation {
+        CommandValidation(command, in: snippetsViewModel.snippets)
+    }
+
     /// Valid when the inline document has text or an image, or any file/link attachment exists.
     private var isContentValid: Bool {
         if !attributedText.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
@@ -176,12 +180,8 @@ struct AddSnippetSheet: View {
 
     // MARK: - Create Snippet
     private func createSnippet() {
-        let trimmedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if trimmedCommand.isEmpty {
-            errorMessage = "Command cannot be empty"
-            return
-        }
+        let validation = commandValidation
+        guard validation.canSave, isContentValid, !isCreating else { return }
 
         let stored = RichContentService.shared.makeStoredItems(
             attributed: attributedText,
@@ -189,8 +189,8 @@ struct AddSnippetSheet: View {
             snippetId: pendingSnippetId
         )
 
-        if stored.content.isEmpty && stored.items == nil {
-            errorMessage = "Content cannot be empty"
+        if stored.items == nil && (!extraItems.isEmpty || RichContentService.shared.containsAttachment(attributedText)) {
+            errorMessage = "Couldn’t save the attachments. Try again."
             return
         }
 
@@ -198,7 +198,7 @@ struct AddSnippetSheet: View {
         errorMessage = ""
 
         snippetsViewModel.createSnippet(
-            command: trimmedCommand,
+            command: validation.command,
             content: stored.content,
             description: description.isEmpty ? nil : description,
             categoryId: categoryId,
@@ -208,6 +208,32 @@ struct AddSnippetSheet: View {
         )
 
         presentationMode.wrappedValue.dismiss()
+    }
+}
+
+struct CommandFeedback: View {
+    let validation: CommandValidation
+
+    var body: some View {
+        Group {
+            switch validation.issue {
+            case .length where validation.command.isEmpty, .none:
+                Text("Use 2–50 characters. Commands are case-sensitive.")
+                    .foregroundColor(DSColors.textTertiary)
+            case .length:
+                Text(validation.canSave ? "You can keep this existing command or use 2–50 characters."
+                                        : "Use 2–50 characters for the command.")
+            case .duplicate:
+                Text(validation.canSave ? "Another snippet also uses this command."
+                                        : "Another snippet uses this command. Choose a different one.")
+            case .prefix(let shorter, let longer):
+                Label("“\(shorter)” may expand before you finish typing “\(longer)”.",
+                      systemImage: "exclamationmark.triangle")
+            }
+        }
+        .font(DSTypography.caption)
+        .foregroundColor(validation.canSave ? DSColors.warning : DSColors.error)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

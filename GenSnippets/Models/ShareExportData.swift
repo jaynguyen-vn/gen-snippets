@@ -40,19 +40,14 @@ struct ShareSnippet: Codable {
         self.richContentItems = richContentItems
     }
 
-    /// Convert from full Snippet model (images converted to Base64 for portability)
-    init(from snippet: Snippet, categoryName: String?) {
+    init(from snippet: Snippet, categoryName: String?, attachments: PortableAttachments) throws {
         self.command = snippet.command
         self.content = snippet.content
         self.description = snippet.description
         self.categoryName = categoryName
         self.contentType = snippet.contentType
-        // Convert image + inline-RTFD file paths to Base64 for portable sharing.
-        // Each helper is a no-op for non-matching types, so chaining is safe.
-        self.richContentItems = snippet.richContentItems?.map { item in
-            let withImage = RichContentService.shared.imageItemToBase64(item)
-            return RichContentService.shared.rtfdItemToBase64(withImage)
-        }
+        let items = snippet.allRichContentItems
+        self.richContentItems = items.isEmpty ? nil : try attachments.encode(items)
     }
 }
 

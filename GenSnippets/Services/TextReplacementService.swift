@@ -5,137 +5,17 @@ import Carbon
 import CoreGraphics
 import os
 
-// Trie node for efficient snippet lookup
-class TrieNode {
-    var children: [Character: TrieNode] = [:]
-    var snippet: Snippet?
-    
-    func insert(command: String, snippet: Snippet) {
-        var currentNode = self
-        for char in command {
-            if currentNode.children[char] == nil {
-                currentNode.children[char] = TrieNode()
-            }
-            currentNode = currentNode.children[char]!
-        }
-        currentNode.snippet = snippet
-    }
-    
-    func findMatchingSuffix(in text: String) -> Snippet? {
-        // Check all possible suffixes of the text
-        for startIndex in text.indices {
-            let suffix = String(text[startIndex...])
-            if let snippet = search(command: suffix) {
-                // Verify it's actually a suffix match
-                if text.hasSuffix(snippet.command) {
-                    return snippet
-                }
-            }
-        }
-        return nil
-    }
-    
-    private func search(command: String) -> Snippet? {
-        var currentNode = self
-        for char in command {
-            guard let nextNode = currentNode.children[char] else {
-                return nil
-            }
-            currentNode = nextNode
-        }
-        return currentNode.snippet
-    }
-}
-
-/// Reversed-command trie for O(k) suffix matching on every keystroke, k = length of the longest
-/// command — independent of how many snippets exist. Commands are inserted character-by-reverse-
-/// order so matching walks the input buffer backwards (last char first); the deepest node reached
-/// that carries a snippet is the LONGEST command that is a suffix of the buffer, matching the
-/// existing "longer commands take precedence" rule without needing the snippets pre-sorted by length.
-final class ReversedCommandTrie {
-    private final class Node {
-        var children: [Character: Node] = [:]
-        var snippet: Snippet?
-    }
-
-    private let root = Node()
-
-    func insert(_ snippet: Snippet) {
-        guard !snippet.command.isEmpty else { return }
-        var node = root
-        for char in snippet.command.reversed() {
-            if node.children[char] == nil {
-                node.children[char] = Node()
-            }
-            node = node.children[char]!
-        }
-        node.snippet = snippet
-    }
-
-    /// Longest snippet command that is a suffix of `buffer`, or nil if none match.
-    func longestSuffixMatch(in buffer: String) -> Snippet? {
-        var node = root
-        var best: Snippet? = nil
-        for char in buffer.reversed() {
-            guard let next = node.children[char] else { break }
-            node = next
-            if let snippet = node.snippet {
-                best = snippet
-            }
-        }
-        return best
-    }
-}
-
-class TextReplacementService {
+final class TextReplacementService {
     static let shared = TextReplacementService()
-    
-    private var snippets: [Snippet] = []
-    private var snippetLookup: [String: String] = [:]
-    private var sortedSnippetsCache: [Snippet] = []
-    private var snippetsLastUpdated: Date = Date()
-    private var snippetsCacheVersion = 0
-    
-    // Thread safety
-    private let snippetQueue = DispatchQueue(label: "com.gensnippets.snippets", attributes: .concurrent)
-    private let bufferLock = NSLock() // Lock for buffer and callback state
 
-    // Trie for efficient snippet lookup
-    private var snippetTrie = TrieNode()
-
-    // Thread-safe snapshot for callback path — avoids snippetQueue.sync contention
-    private var _snippetSnapshot: [Snippet] = []
-    private var snippetSnapshotLock = os_unfair_lock()
-    private var snippetSnapshot: [Snippet] {
-        get {
-            os_unfair_lock_lock(&snippetSnapshotLock)
-            defer { os_unfair_lock_unlock(&snippetSnapshotLock) }
-            return _snippetSnapshot
-        }
-        set {
-            os_unfair_lock_lock(&snippetSnapshotLock)
-            _snippetSnapshot = newValue
-            os_unfair_lock_unlock(&snippetSnapshotLock)
-        }
-    }
-
-    // Reversed-command trie snapshot for the hot path (checkForCommands). Rebuilt wholesale in
-    // updateSnippets and published here — O(len of longest command) matching per keystroke instead
-    // of a linear scan over every snippet.
-    private var _reversedTrieSnapshot = ReversedCommandTrie()
-    private var reversedTrieSnapshotLock = os_unfair_lock()
-    private var reversedTrieSnapshot: ReversedCommandTrie {
-        get {
-            os_unfair_lock_lock(&reversedTrieSnapshotLock)
-            defer { os_unfair_lock_unlock(&reversedTrieSnapshotLock) }
-            return _reversedTrieSnapshot
-        }
-        set {
-            os_unfair_lock_lock(&reversedTrieSnapshotLock)
-            _reversedTrieSnapshot = newValue
-            os_unfair_lock_unlock(&reversedTrieSnapshotLock)
-        }
-    }
+    // Build snapshots in order, away from the tap. Only publication and input state take the lock.
+    private let snippetQueue = DispatchQueue(label: "com.gensnippets.snippets")
+    private let bufferLock = NSLock()
+    private var matcher = CommandMatcher()
+    private var inputBuffer = InputBuffer()
+    private var inputRevision: UInt64 = 0
+    private enum ExpansionPhase { case idle, deleting, inserting }
+    private var phase = ExpansionPhase.idle
 
     // Cache compiled regex
     private static let keywordRegex = try? NSRegularExpression(pattern: "\\{([^}]+)\\}", options: [])
@@ -191,48 +71,20 @@ class TextReplacementService {
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         return formatter
     }()
-    
+
     private var cancellables = Set<AnyCancellable>()
     private var isMonitoring = false
-    private var currentInputBuffer = ""
-    private let maxBufferSize = 50 // Reduced to prevent memory accumulation
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var deadKeyState: UInt32 = 0
-    private weak var weakSelf: TextReplacementService?
-    private var selfReference: Unmanaged<TextReplacementService>? // Keep for callback compatibility
-    private var lastKeyTime: TimeInterval = 0
-    private var lastKeyCode: CGKeyCode = 0
-    private var lastCharHandled: String = ""
-    private var lastCharHandledTime: TimeInterval = 0
-    // Thread-safe expansion flag — read on event tap thread, written on background queue
-    private var _isPerformingExpansion = false
-    private var expansionLock = os_unfair_lock()
-    private var isPerformingExpansion: Bool {
-        get {
-            os_unfair_lock_lock(&expansionLock)
-            defer { os_unfair_lock_unlock(&expansionLock) }
-            return _isPerformingExpansion
-        }
-        set {
-            os_unfair_lock_lock(&expansionLock)
-            _isPerformingExpansion = newValue
-            os_unfair_lock_unlock(&expansionLock)
-        }
-    }
-
-    // Buffer inactivity is checked via timestamp comparison in handleKeyPress (see lastBufferActivityTime)
-    // instead of a Timer rescheduled on every keystroke — avoids a main-thread Timer invalidate+create
-    // per key press.
-    private var lastBufferActivityTime: TimeInterval = 0
-    private let bufferInactivityTimeout: TimeInterval = 15.0 // Clear buffer after 15 seconds of inactivity
+    private var selfReference: Unmanaged<TextReplacementService>?
     private var eventTapCheckTimer: Timer?
     private var eventTapDisabledCount = 0
     private var lastDisabledTime: Date?
     private var callbackExecutionTimes: [TimeInterval] = []
     private var callbackTimesLock = os_unfair_lock() // Protect cross-thread access
     private let maxExecutionTimesCount = 50 // Limit array size to prevent memory growth
-    
+
     private var cachedEventSource: CGEventSource?
 
     // App Nap assertion held for the entire monitoring lifetime. As a menu-bar app with no
@@ -257,7 +109,7 @@ class TextReplacementService {
             }
             .store(in: &cancellables)
     }
-    
+
     deinit {
         // Capture timer reference before cleanup to avoid sync deadlock
         let eventTapTimer = eventTapCheckTimer
@@ -277,20 +129,14 @@ class TextReplacementService {
 
         stopMonitoring()
 
-        // Clean up retain cycle - already handled in stopMonitoring
-        weakSelf = nil
-
         // Cancel all Combine subscriptions
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
 
         // Clear all cached data
         cachedEventSource = nil
-        sortedSnippetsCache.removeAll()
-        snippets.removeAll()
-        snippetLookup.removeAll()
     }
-    
+
     private func setupKeyMonitor() {
         let trusted = AXIsProcessTrusted()
         if !trusted {
@@ -302,10 +148,10 @@ class TextReplacementService {
 
         print("[TextReplacementService] ✅ Has accessibility permissions")
 
-        weakSelf = self
         selfReference = Unmanaged.passRetained(self)
-        
-        let eventMask = (1 << CGEventType.keyDown.rawValue)
+
+        let eventTypes: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let eventMask = eventTypes.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let eventTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -315,16 +161,17 @@ class TextReplacementService {
                 guard let refcon = refcon else {
                     return Unmanaged.passUnretained(event)
                 }
-                
+
                 let service = Unmanaged<TextReplacementService>.fromOpaque(refcon).takeUnretainedValue()
-                
+
                 // Handle event tap being disabled by system
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    service.resetInputBuffer()
                     service.eventTapDisabledCount += 1
                     service.lastDisabledTime = Date()
                     let disabledType = type == .tapDisabledByTimeout ? "TIMEOUT" : "USER_INPUT"
                     print("[TextReplacementService] 🔴 Event tap disabled by \(disabledType)! Count: \(service.eventTapDisabledCount), Time: \(Date())")
-                    
+
                     // Log average callback execution time
                     os_unfair_lock_lock(&service.callbackTimesLock)
                     if !service.callbackExecutionTimes.isEmpty {
@@ -335,14 +182,14 @@ class TextReplacementService {
                     } else {
                         os_unfair_lock_unlock(&service.callbackTimesLock)
                     }
-                    
+
                     if let tap = service.eventTap {
                         CGEvent.tapEnable(tap: tap, enable: true)
                         print("[TextReplacementService] ✅ Event tap re-enabled")
                     }
                     return Unmanaged.passUnretained(event)
                 }
-                
+
                 if type == .keyDown {
                     let startTime = CFAbsoluteTimeGetCurrent()
                     defer {
@@ -357,174 +204,38 @@ class TextReplacementService {
                             print("[TextReplacementService] ⚠️ Slow callback: \(String(format: "%.3f", executionTime * 1000))ms")
                         }
                     }
-                    
-                    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-                    let flags = event.flags
 
-                    // While the expansion pipeline temporarily owns NSPasteboard.general, a real
-                    // Cmd+V must wait for the user's original clipboard to be restored. Synthetic
-                    // paste events are tagged by ClipboardPasteCoordinator and pass straight through.
-                    let isPlainCommandV = keyCode == 0x09 &&
-                        flags.contains(.maskCommand) &&
-                        !flags.contains(.maskControl) &&
-                        !flags.contains(.maskAlternate) &&
-                        !flags.contains(.maskShift)
-                    if isPlainCommandV,
-                       !ClipboardPasteCoordinator.isSynthetic(event),
-                       ClipboardPasteCoordinator.shared.deferPhysicalPasteIfNeeded() {
-                        return nil
-                    }
-                    
-                    if flags.contains(.maskCommand) || flags.contains(.maskControl) {
-                        return Unmanaged.passUnretained(event)
-                    }
-                    
-                    if keyCode == 0x33 {
-                        // Skip backspaces WE synthesized to delete the typed command (deleteLastCharacters).
-                        // Without this guard they re-enter the tap and double-trim the buffer that
-                        // checkForCommands() already trimmed via dropLast, corrupting subsequent matches.
-                        // Genuine user backspaces (isPerformingExpansion == false) still fall through and
-                        // re-check commands — that recovery-after-typo behavior is intentional.
-                        if service.isPerformingExpansion {
-                            return Unmanaged.passUnretained(event)
-                        }
-                        service.bufferLock.lock()
-                        if !service.currentInputBuffer.isEmpty {
-                            service.currentInputBuffer.removeLast()
-                            let bufferCount = service.currentInputBuffer.count
-                            service.bufferLock.unlock()
-                            // Re-checking after backspace is intentional: it lets a typo overshoot
-                            // recover via backspace (e.g. `;sigx` + backspace → expands `;sig`)
-                            // instead of forcing the user to retype the whole command. Do not remove.
-                            if bufferCount >= 2 {
-                                service.checkForCommands()
-                            }
-                        } else {
-                            service.bufferLock.unlock()
-                        }
-                        return Unmanaged.passUnretained(event)
-                    }
-                    
-                    // Distinguish genuine OS key-repeat (holding a key down) from duplicate delivery
-                    // by certain input methods (evkey/OpenKey can double-fire the same character).
-                    // The dedup windows below exist for the latter and must NOT swallow the former —
-                    // at fast Key Repeat speeds, real repeats can fire well under 30ms apart, and the
-                    // old logic (no autorepeat check) silently dropped ~2/3 of held-key characters,
-                    // desyncing the buffer from what's actually on screen.
-                    let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-
-                    // Prevent duplicate key processing by checking time and key code
-                    let currentTime = CFAbsoluteTimeGetCurrent()
-                    let isRepeatedKey = !isAutorepeat && (currentTime - service.lastKeyTime < 0.008) && CGKeyCode(keyCode) == service.lastKeyCode
-
-                    // Only process this key if it's not a repeated key from input method
-                    if !isRepeatedKey {
-                        service.lastKeyTime = currentTime
-                        service.lastKeyCode = CGKeyCode(keyCode)
-
-                        // Try to get the character directly from the event first (better for input methods like evkey)
-                        if let nsEvent = NSEvent(cgEvent: event) {
-                            let characters = nsEvent.characters ?? ""
-
-                            if !characters.isEmpty {
-                                #if DEBUG
-                                print("[TextReplacementService] 📝 Character from NSEvent: \(characters)")
-                                #endif
-
-                                // Check if we've just handled this exact same character
-                                // Use lastCharHandledTime (not lastKeyTime which was just set to currentTime)
-                                // No time-based reset of lastCharHandled needed: the condition above
-                                // already falls through once 30ms pass, regardless of the stored value.
-                                if isAutorepeat || characters != service.lastCharHandled || (currentTime - service.lastCharHandledTime > 0.03) {
-                                    service.handleKeyPress(characters)
-                                    service.lastCharHandled = characters
-                                    service.lastCharHandledTime = currentTime
-                                } else {
-                                    #if DEBUG
-                                    print("[TextReplacementService] ⚠️ Skipping duplicate character: \(characters)")
-                                    #endif
-                                }
-
-                                // Return early, we've already processed the character
-                                return Unmanaged.passUnretained(event)
-                            }
-                        }
-                        
-                        // Fallback to UCKeyTranslate (better for standard keyboard layouts)
-                        var chars: [UniChar] = [0]
-                        var length: Int = 0
-                        let keyboard = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
-                        
-                        if let layoutData = TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData) {
-                            let data = Unmanaged<CFData>.fromOpaque(layoutData).takeUnretainedValue()
-                            let keyboardLayout = unsafeBitCast(CFDataGetBytePtr(data),
-                                                             to: UnsafePointer<UCKeyboardLayout>.self)
-                            
-                            let status = UCKeyTranslate(
-                                keyboardLayout,
-                                UInt16(keyCode),
-                                UInt16(kUCKeyActionDown),
-                                0,
-                                UInt32(LMGetKbdType()),
-                                OptionBits(kUCKeyTranslateNoDeadKeysBit),
-                                &service.deadKeyState,
-                                1,
-                                &length,
-                                &chars
-                            )
-                            
-                            if status == noErr,
-                               let char = String(bytes: Data(bytes: chars, count: length * 2),
-                                               encoding: .utf16LittleEndian) {
-                                #if DEBUG
-                                print("[TextReplacementService] 📝 Received key: \(char)")
-                                #endif
-                                
-                                // Check if we've just handled this exact same character
-                                // Use lastCharHandledTime (not lastKeyTime which was just set to currentTime)
-                                // No time-based reset of lastCharHandled needed: the condition above
-                                // already falls through once 30ms pass, regardless of the stored value.
-                                if isAutorepeat || char != service.lastCharHandled || (currentTime - service.lastCharHandledTime > 0.03) {
-                                    service.handleKeyPress(char)
-                                    service.lastCharHandled = char
-                                    service.lastCharHandledTime = currentTime
-                                } else {
-                                    #if DEBUG
-                                    print("[TextReplacementService] ⚠️ Skipping duplicate character: \(char)")
-                                    #endif
-                                }
-                            }
-                        }
-                    } else {
-                        #if DEBUG
-                        print("[TextReplacementService] ⚠️ Detected repeated key - skipping")
-                        #endif
-                    }
+                    if service.handleKeyDown(event) { return nil }
+                } else {
+                    // A mouse down can change the insertion point even inside the same field.
+                    service.resetInputBuffer()
                 }
-                
+
                 return Unmanaged.passUnretained(event)
             },
             userInfo: selfReference?.toOpaque()
         ) else {
+            selfReference?.release()
+            selfReference = nil
             print("[TextReplacementService] ❌ Failed to create event tap")
             return
         }
-        
+
         self.eventTap = eventTap
-        
+
         runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
         if let runLoopSource = runLoopSource {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
             print("[TextReplacementService] ✅ Added to run loop")
         }
-        
+
         CGEvent.tapEnable(tap: eventTap, enable: true)
         print("[TextReplacementService] ✅ Key monitor setup complete")
-        
+
         // Start timer to check if event tap is still enabled
         startEventTapCheckTimer()
     }
-    
+
     private func startEventTapCheckTimer() {
         // Ensure timer operations happen on main thread
         let setupTimer = { [weak self] in
@@ -559,7 +270,7 @@ class TextReplacementService {
             }
         }
     }
-    
+
     private func checkAndReenableEventTap() {
         guard let eventTap = eventTap else { return }
 
@@ -575,6 +286,7 @@ class TextReplacementService {
         }
 
         if !isEnabled {
+            resetInputBuffer()
             print("[TextReplacementService] 🔴 Event tap found disabled in periodic check!")
             CGEvent.tapEnable(tap: eventTap, enable: true)
 
@@ -608,630 +320,415 @@ class TextReplacementService {
             }
         }
     }
-    
-    private func handleKeyPress(_ char: String) {
-        #if DEBUG
-        print("[TextReplacementService] 🔍 Handling key press: \(char)")
-        #endif
-        
-        // Skip events generated by our own expansion (backspaces/paste)
-        if isPerformingExpansion {
-            #if DEBUG
-            print("[TextReplacementService] ⚠️ Skipping key during expansion")
-            #endif
-            return
-        }
 
-        // Clear the buffer if it's been inactive too long. A cheap timestamp check replaces a
-        // Timer that used to be invalidated + rescheduled on every single keystroke.
-        let now = CFAbsoluteTimeGetCurrent()
-        if lastBufferActivityTime > 0 && (now - lastBufferActivityTime) > bufferInactivityTimeout {
-            bufferLock.lock()
-            #if DEBUG
-            if !currentInputBuffer.isEmpty {
-                print("[TextReplacementService] 🧹 Clearing buffer due to inactivity: '\(currentInputBuffer)'")
-            }
-            #endif
-            currentInputBuffer = ""
-            bufferLock.unlock()
-        }
-        lastBufferActivityTime = now
+    // MARK: - Input boundaries
 
-        // Skip empty characters that might come from input methods
-        if char.isEmpty {
-            #if DEBUG
-            print("[TextReplacementService] ⚠️ Skipped empty character")
-            #endif
-            return
-        }
-        
-        // Detect if character comes from an input method (like evkey)
-        // by checking if it contains combining diacritical marks (common in Vietnamese)
-        let containsDiacritics = char.unicodeScalars.contains { 
-            ($0.value >= 0x0300 && $0.value <= 0x036F) || // Combining Diacritical Marks
-            ($0.value >= 0x1AB0 && $0.value <= 0x1AFF) || // Combining Diacritical Marks Extended
-            ($0.value >= 0x1DC0 && $0.value <= 0x1DFF)    // Combining Diacritical Marks Supplement
-        }
-        
-        if containsDiacritics {
-            #if DEBUG
-            print("[TextReplacementService] 🔤 Detected diacritical mark in: \(char)")
-            #endif
-            // Special handling for diacritical marks if needed
-        }
-        
-        if char == String(Character(UnicodeScalar(0x7F)!)) ||
-           char == "\u{8}" ||
-           char.utf16.contains(0x7F) ||
-           char.utf16.contains(0x8) {
-            
-            #if DEBUG
-            print("[TextReplacementService] 🔍 Detected backspace key")
-            #endif
-            
-            bufferLock.lock()
-            if !currentInputBuffer.isEmpty {
-                let deletedChar = String(currentInputBuffer.last!)
-                currentInputBuffer.removeLast()
-                let bufferCount = currentInputBuffer.count
-                bufferLock.unlock()
+    /// Called when the active app or the current expansion policy changes.
+    func resetInputBuffer() {
+        clearInput()
+        ExpansionUndo.shared.invalidate()
+    }
 
-                #if DEBUG
-                print("[TextReplacementService] 🔙 Backspace - Deleted '\(deletedChar)'")
-                #endif
+    private func clearInput(cancelPending: Bool = true) {
+        bufferLock.lock()
+        inputBuffer.reset()
+        if cancelPending { inputRevision &+= 1 }
+        bufferLock.unlock()
+    }
 
-                // Re-checking after backspace is intentional: it lets a typo overshoot recover via
-                // backspace (e.g. `;sigx` + backspace → expands `;sig`) instead of forcing a retype.
-                if bufferCount >= 2 {
-                    checkForCommands()
-                }
-            } else {
-                bufferLock.unlock()
-            }
-            return
-        }
-
-        if char.rangeOfCharacter(from: .whitespaces.union(.alphanumerics).union(.punctuationCharacters)) != nil {
-            bufferLock.lock()
-            if currentInputBuffer.count >= maxBufferSize {
-                // Drop only the overflow (not half the buffer). Halving used to permanently break
-                // any command longer than maxBufferSize/2 (25 chars) typed right after the trim.
-                let overflow = currentInputBuffer.count - maxBufferSize + 1
-                currentInputBuffer.removeFirst(overflow)
-            }
-            currentInputBuffer += char
-            bufferLock.unlock()
-            
-            #if DEBUG
-            print("[TextReplacementService] 📝 Current buffer: '\(currentInputBuffer)'")
-            #endif
-            
-            checkForCommands()
+    /// Return true only when the clipboard coordinator has accepted a physical paste for replay.
+    private func handleKeyDown(_ event: CGEvent) -> Bool {
+        guard !ClipboardPasteCoordinator.isSynthetic(event) else { return false }
+        let keyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags
+        let modifiers = flags.intersection([.maskCommand, .maskControl, .maskShift, .maskAlternate, .maskSecondaryFn])
+        if keyCode == kVK_Escape && modifiers.isEmpty {
+            ExpansionUndo.shared.undoIfPossible()
         } else {
-            #if DEBUG
-            print("[TextReplacementService] ⚠️ Ignored non-printable character: \(char.unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: " "))")
-            #endif
+            ExpansionUndo.shared.invalidate()
+        }
+
+        // Defer before checking policy: the lease must protect the user's clipboard even if they
+        // switch apps or pause expansion during a paste. A deferred Cmd+V hasn't moved the caret.
+        if keyCode == kVK_ANSI_V, modifiers == .maskCommand {
+            let revision = currentRevision
+            let target = ExpansionTarget.capture()?.withInputGuard { self.currentRevision == revision }
+            if ClipboardPasteCoordinator.shared.deferPhysicalPasteIfNeeded(at: target) {
+                clearInput(cancelPending: false)
+                return true
+            }
+        }
+
+        guard ExpansionPreferences.shared.allowsTyping,
+              !InputBuffer.isBoundary(keyCode: keyCode, flags: flags) else {
+            clearInput()
+            return false
+        }
+
+        let characters = keyCode == kVK_Delete ? "" : translatedCharacters(from: event, keyCode: keyCode)
+        let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let now = CFAbsoluteTimeGetCurrent()
+        bufferLock.lock()
+        if phase != .idle {
+            // Stop backspacing immediately if a new character arrives. After deletion, a printable
+            // key must not silently discard the paste that replaces the now-missing command.
+            if InputBuffer.isBackspace(keyCode: keyCode, characters: characters)
+                || (phase == .deleting && !inputBuffer.isDuplicate(
+                    keyCode: keyCode, characters: characters, isAutorepeat: isAutorepeat, at: now
+                )) {
+                inputRevision &+= 1
+            }
+            bufferLock.unlock()
+            return false
+        }
+        inputRevision &+= 1
+        guard inputBuffer.record(keyCode: keyCode, characters: characters, isAutorepeat: isAutorepeat, at: now),
+              let snippet = matcher.longestSuffixMatch(in: inputBuffer.text) else {
+            bufferLock.unlock()
+            return false
+        }
+        let revision = inputRevision
+        bufferLock.unlock()
+
+        // Probe the frontmost app only after a match. Secure input, games, and policy changes must
+        // be rejected before deleting anything. An active Vietnamese IME alone isn't composition.
+        guard let target = ExpansionTarget.capture(),
+              ExpansionPreferences.shared.allowsTyping(in: target.application) else {
+            clearInput()
+            return false
+        }
+        let category = EdgeCaseHandler.detectAppCategory()
+        guard !category.shouldDisableExpansion,
+              beginExpansion(at: revision, typed: true) else {
+            clearInput()
+            return false
+        }
+
+        DispatchQueue.global(qos: .userInteractive).async {
+            self.expand(snippet, target: target, category: category, typed: true, revision: revision)
+        }
+        return false
+    }
+
+    private func translatedCharacters(from event: CGEvent, keyCode: CGKeyCode) -> String {
+        // Prefer the input method's text (e.g. evkey), with a layout fallback for raw events.
+        if let characters = NSEvent(cgEvent: event)?.characters, !characters.isEmpty {
+            return characters
+        }
+        guard let keyboard = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let layoutData = TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData) else {
+            return ""
+        }
+        let data = Unmanaged<CFData>.fromOpaque(layoutData).takeUnretainedValue()
+        let layout = unsafeBitCast(CFDataGetBytePtr(data), to: UnsafePointer<UCKeyboardLayout>.self)
+        var chars: [UniChar] = [0]
+        var length = 0
+        let status = UCKeyTranslate(
+            layout, keyCode, UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()),
+            OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, 1, &length, &chars
+        )
+        guard status == noErr, length > 0 else { return "" }
+        return String(decoding: chars.prefix(length), as: UTF16.self)
+    }
+
+    // MARK: - Expansion lifecycle
+
+    private func beginExpansion(at revision: UInt64, typed: Bool) -> Bool {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        guard phase == .idle, inputRevision == revision else { return false }
+        phase = typed ? .deleting : .inserting
+        if !typed { inputBuffer.reset() }
+        return true
+    }
+
+    private func endExpansion() {
+        bufferLock.lock()
+        inputBuffer.reset()
+        phase = .idle
+        bufferLock.unlock()
+    }
+
+    private var currentRevision: UInt64 {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        return inputRevision
+    }
+
+    private func guardedTarget(_ target: ExpansionTarget, typed: Bool, revision: UInt64) -> ExpansionTarget {
+        target.addingInputGuard {
+            self.currentRevision == revision && (!typed || ExpansionPreferences.shared.allowsTyping)
         }
     }
-    
-    private func checkForCommands() {
-        // Take a thread-safe snapshot of buffer for matching
-        bufferLock.lock()
-        let bufferCopy = currentInputBuffer
-        bufferLock.unlock()
 
-        // Early exit if buffer is too small to contain any commands
-        guard bufferCopy.count >= 2 else { return }
-
-        // O(k) trie lookup, k = length of longest command — independent of snippet count.
-        // Replaces a linear scan over every snippet that used to run on every keystroke.
-        guard let snippet = reversedTrieSnapshot.longestSuffixMatch(in: bufferCopy) else { return }
-
-        #if DEBUG
-        // Cross-check against the old linear-scan algorithm during rollout of the trie matcher.
-        let linearMatch = snippetSnapshot.first { candidate in
-            bufferCopy.count >= candidate.command.count && bufferCopy.hasSuffix(candidate.command)
+    func insertSnippetDirectly(_ snippet: Snippet, target: ExpansionTarget) {
+        let revision = currentRevision
+        guard target.isCurrent, beginExpansion(at: revision, typed: false) else { return }
+        let category = EdgeCaseHandler.detectAppCategory()
+        DispatchQueue.global(qos: .userInteractive).async {
+            self.expand(snippet, target: target, category: category, typed: false, revision: revision)
         }
-        if linearMatch?.command != snippet.command {
-            print("[TextReplacementService] ⚠️ MATCHER MISMATCH — trie: '\(snippet.command)', linear: '\(linearMatch?.command ?? "nil")' for buffer '\(bufferCopy)'")
-        }
-        #endif
+    }
 
-        // Cache app category once for the entire expansion lifecycle. This avoids 5-6 redundant
-        // detectAppCategory() probes and guarantees pipeline coherence even if the user switches
-        // app mid-paste. Detected synchronously here, BEFORE the buffer is touched: password-field/
-        // game must leave the buffer (and the on-screen text) completely untouched, so the guard has
-        // to run before any trim happens — trimming first and aborting in the async block below would
-        // desync currentInputBuffer from what's actually still on screen (no real backspace was sent).
-        // Safe to call on the event-tap thread now that isGame() no longer scans the window list
-        // (see EdgeCaseHandler) — remaining checks are cheap bundle-ID/array lookups.
-        let cachedCategory = EdgeCaseHandler.detectAppCategory()
-        if cachedCategory.shouldDisableExpansion {
-            #if DEBUG
-            print("[TextReplacementService] 🚫 Expansion disabled for category: \(cachedCategory)")
-            #endif
-            return
-        }
-
-        let charsToDelete = snippet.command.count
-
-        bufferLock.lock()
-        currentInputBuffer = String(currentInputBuffer.dropLast(charsToDelete))
-        bufferLock.unlock()
-
-        #if DEBUG
-        print("[TextReplacementService] ✅ Found matching suffix command: '\(snippet.command)'")
-        #endif
-
-        // Dispatch off the event tap thread to avoid macOS disabling the tap
-        // Hold isPerformingExpansion = true through full lifecycle (deletion + paste + restore)
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            self?.isPerformingExpansion = true
-            self?.deleteLastCharacters(count: charsToDelete, category: cachedCategory)
-            // NOTE: Do NOT reset isPerformingExpansion here — keep it true until paste + restore completes
-
-            // Check if snippet contains custom metafields
-            if MetafieldService.shared.containsMetafields(snippet.content) {
-                // Save previous app before showing dialog
-                DispatchQueue.main.async {
-                    MetafieldInputController.shared.savePreviousApp()
+    private func expand(
+        _ snippet: Snippet, target: ExpansionTarget, category: EdgeCaseHandler.AppCategory,
+        typed: Bool, revision: UInt64
+    ) {
+        let destination = guardedTarget(target, typed: typed, revision: revision)
+        if MetafieldService.shared.containsMetafields(snippet.content) {
+            // Never send backspaces after a panel has taken focus and the caret may have moved.
+            if typed && !deleteLastCharacters(count: snippet.command.count, category: category, target: destination) {
+                endExpansion()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (typed ? 0.1 : 0)) {
+                guard destination.isCurrent else {
+                    self.endExpansion()
+                    return
                 }
-
-                // Wait for deletion to complete before showing dialog
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    MetafieldInputController.shared.showInputDialog(for: snippet) { [weak self] processedContent, values in
-                        guard let processedContent = processedContent else {
-                            self?.isPerformingExpansion = false
-                            return
-                        }
-
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            // Rich snippets (inline images/files) substitute the {{field}} values into
-                            // the document's text runs and paste via the rich path so images survive.
-                            // Plain-text snippets keep the flattened-string paste.
-                            if snippet.hasRichContent {
-                                DispatchQueue.global(qos: .userInteractive).async {
-                                    RichContentService.shared.insertRichContent(
-                                        for: snippet,
-                                        metafieldValues: values ?? [:]
-                                    ) {
-                                        self?.isPerformingExpansion = false
-                                    }
-                                }
-                            } else {
-                                // Re-detect category here: metafield dialog may have changed frontmost app.
-                                // beginLease may wait for a previous expansion, so never call it on main.
-                                let category = EdgeCaseHandler.detectAppCategory()
-                                DispatchQueue.global(qos: .userInteractive).async {
-                                    self?.insertText(processedContent, category: category)
-                                }
-                            }
-                            UsageTracker.shared.recordUsage(for: snippet.command)
-                        }
+                let controller = MetafieldInputController.shared
+                controller.showInputDialog(for: snippet, target: target) { content, values in
+                    let revision = self.currentRevision
+                    guard let content, target.isCurrent,
+                          !typed || ExpansionPreferences.shared.allowsTyping(in: target.application) else {
+                        self.endExpansion()
+                        return
                     }
+                    // The dialog temporarily owned focus. Keep the original PID and start a fresh
+                    // input watch only after returning to it. Never recapture the frontmost app.
+                    let restored = self.guardedTarget(target, typed: typed, revision: revision)
+                    self.scheduleInsertion(
+                        snippet, content: content, values: values ?? [:], target: restored, category: category,
+                        replaceTrigger: false
+                    )
+                }
+            }
+        } else {
+            let content = typed || snippet.hasRichContent
+                ? snippet.content
+                : processSnippetWithPlaceholders(snippet.content)
+            scheduleInsertion(
+                snippet, content: content, values: [:], target: destination, category: category,
+                replaceTrigger: typed
+            )
+        }
+    }
+
+    private func scheduleInsertion(
+        _ snippet: Snippet, content: String, values: [String: String], target: ExpansionTarget,
+        category: EdgeCaseHandler.AppCategory, replaceTrigger: Bool
+    ) {
+        // beginLease can block on a previous clipboard restore. Never wait on the main queue.
+        DispatchQueue.global(qos: .userInteractive).async {
+            guard target.isCurrent else {
+                self.endExpansion()
+                return
+            }
+            if snippet.hasRichContent {
+                RichContentService.shared.insertRichContent(
+                    for: snippet, target: target, metafieldValues: values,
+                    beforeFirstPaste: {
+                        !replaceTrigger || self.deleteLastCharacters(
+                            count: snippet.command.count, category: category, target: target
+                        )
+                    }
+                ) { pasted in
+                    if pasted { UsageTracker.shared.recordUsage(for: snippet.command) }
+                    self.endExpansion()
                 }
             } else {
-                // No metafields, insert directly
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    // Route by hasRichContent (not first-block type) so mixed snippets whose
-                    // first block is text still take the rich path and paste their images/files.
-                    if snippet.hasRichContent {
-                        DispatchQueue.global(qos: .userInteractive).async {
-                            RichContentService.shared.insertRichContent(for: snippet) {
-                                self?.isPerformingExpansion = false
-                            }
-                        }
-                        #if DEBUG
-                        print("[TextReplacementService] 🖼️ Inserted rich content (\(snippet.actualContentType.displayName)) for: \(snippet.command)")
-                        #endif
-                    } else {
-                        // beginLease may wait for a previous expansion, so never call it on main.
-                        DispatchQueue.global(qos: .userInteractive).async {
-                            self?.insertText(snippet.content, category: cachedCategory)
-                        }
-                    }
-                    UsageTracker.shared.recordUsage(for: snippet.command)
-                    #if DEBUG
-                    print("[TextReplacementService] 📊 Recorded usage for snippet: \(snippet.command)")
-                    #endif
-                }
+                self.insertText(
+                    content, command: snippet.command, target: target, category: category, replaceTrigger: replaceTrigger
+                )
             }
         }
     }
-    
-    private func deleteLastCharacters(count: Int, category: EdgeCaseHandler.AppCategory? = nil) {
-        guard count > 0 else { return }
 
+    private func deleteLastCharacters(
+        count: Int, category: EdgeCaseHandler.AppCategory, target: ExpansionTarget
+    ) -> Bool {
         let source = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
-
-        guard let deleteDown = CGEvent(keyboardEventSource: source, virtualKey: 0x33, keyDown: true),
-              let deleteUp = CGEvent(keyboardEventSource: source, virtualKey: 0x33, keyDown: false) else {
-            return
+        guard count > 0,
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 0x33, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0x33, keyDown: false) else {
+            return false
+        }
+        [down, up].forEach {
+            $0.flags = .maskNonCoalesced
+            ClipboardPasteCoordinator.markAsSynthetic($0)
         }
 
-        deleteDown.flags = .maskNonCoalesced
-        deleteUp.flags = .maskNonCoalesced
-
-        // Use passed-in category if available; fallback to detecting (for legacy callers)
-        let resolvedCategory = category ?? EdgeCaseHandler.detectAppCategory()
-        let timingConfig: (deletion: TimeInterval, paste: TimeInterval, useSimple: Bool) = (
-            deletion: resolvedCategory.deletionDelay,
-            paste: resolvedCategory.pasteDelay,
-            useSimple: resolvedCategory.useSimpleDeletion
-        )
-
-        #if DEBUG
-        print("[TextReplacementService] ⏱️ Using deletion delay: \(timingConfig.deletion * 1000)ms, simple: \(timingConfig.useSimple)")
-        #endif
-
-        // Deletion is always individual backspaces. A prior fast path selected the run with
-        // Shift+Left before deleting, but Shift+Left is not universal: a terminal receives it as
-        // ESC[1;2D and echoes a literal "D" per keypress, leaving the command itself on screen.
-        // Backspace means the same thing in every app, and 20 characters cost about 20ms here.
-        let perKeyDelay = (timingConfig.useSimple || count <= 3)
-            ? timingConfig.deletion
-            : timingConfig.deletion * 0.6  // runs of 4+ tolerate a slightly tighter cadence
-
+        // Shift+Left emits escape sequences in terminals. Always delete with backspace.
+        let delay = category.deletionDelay * (category.useSimpleDeletion || count <= 3 ? 1 : 0.6)
         for _ in 0..<count {
-            deleteDown.post(tap: .cghidEventTap)
-            Thread.sleep(forTimeInterval: perKeyDelay)
-            deleteUp.post(tap: .cghidEventTap)
-            Thread.sleep(forTimeInterval: perKeyDelay)
+            guard target.isCurrent else { return false }
+            down.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: delay)
+            up.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: delay)
         }
-    }
-    
-    private func isWebBrowser() -> Bool {
-        guard let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
-            return false
-        }
-
-        let browserBundleIDs = [
-            "com.google.Chrome",
-            "com.apple.Safari",
-            "org.mozilla.firefox",
-            "com.microsoft.edgemac",
-            "com.brave.Browser",
-            "com.opera.Opera",
-            "com.vivaldi.Vivaldi",
-            "com.coccoc.Coccoc"  // Cốc Cốc browser
-        ]
-
-        #if DEBUG
-        print("[TextReplacementService] Current app: \(bundleID)")
-        #endif
-
-        return browserBundleIDs.contains(bundleID)
+        bufferLock.lock()
+        inputBuffer.reset()
+        phase = .inserting
+        bufferLock.unlock()
+        return true
     }
 
-    private func isTerminalApp() -> Bool {
-        guard let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
-            return false
-        }
+    // MARK: - Plain text paste
 
-        let terminalBundleIDs = [
-            "com.apple.Terminal",
-            "com.googlecode.iterm2",
-            "net.kovidgoyal.kitty",
-            "com.github.wez.wezterm",
-            "io.alacritty",
-            "dev.warp.Warp-Stable",
-            "com.mitchellh.ghostty",
-            "com.microsoft.VSCode"  // VSCode's integrated terminal
-        ]
-
-        return terminalBundleIDs.contains(bundleID)
-    }
-
-    private func insertText(_ text: String, category: EdgeCaseHandler.AppCategory? = nil) {
+    private func insertText(
+        _ text: String, command: String, target: ExpansionTarget,
+        category: EdgeCaseHandler.AppCategory, replaceTrigger: Bool
+    ) {
         guard !text.isEmpty else {
-            isPerformingExpansion = false
+            endExpansion()
             return
         }
+        let coordinator = ClipboardPasteCoordinator.shared
+        let lease = coordinator.beginLease()
+        var pasted = false
+        defer {
+            if !pasted {
+                coordinator.restoreNow(lease)
+                endExpansion()
+            }
+        }
 
-        let clipboardLease = ClipboardPasteCoordinator.shared.beginLease()
-
-        // First find cursor position marker in the original text
-        var processedText = text
-        var cursorPosition: Int? = nil
-
-        // Resolve clipboard keywords from the OUTERMOST lease snapshot. A second expansion can begin
-        // while the first snippet is still on the pasteboard; reading NSPasteboard.general here would
-        // incorrectly resolve {clipboard}/{upper}/{lower} to that transient snippet.
-        processedText = processSpecialKeywordsWithCursor(
-            processedText,
-            cursorPosition: &cursorPosition,
-            clipboardSnapshot: .some(clipboardLease.originalClipboardString)
+        // Resolve from the lease's user-owned clipboard, never another expansion's temporary write.
+        var cursorPosition: Int?
+        let processedText = processSpecialKeywordsWithCursor(
+            text, cursorPosition: &cursorPosition, clipboardSnapshot: .some(lease.originalClipboardString)
         )
-
         let pasteboard = NSPasteboard.general
-
-        // Use passed-in category if available; fallback to detecting (for legacy callers)
-        let resolvedCategory = category ?? EdgeCaseHandler.detectAppCategory()
-        let timingConfig: (deletion: TimeInterval, paste: TimeInterval, useSimple: Bool) = (
-            deletion: resolvedCategory.deletionDelay,
-            paste: resolvedCategory.pasteDelay,
-            useSimple: resolvedCategory.useSimpleDeletion
-        )
-
-        #if DEBUG
-        print("[TextReplacementService] ⏱️ Using paste delay: \(timingConfig.paste * 1000)ms for current app")
-        #endif
-
-        // Clear and set new content
+        guard target.isCurrent, pasteboard.changeCount == lease.initialChangeCount else { return }
         pasteboard.clearContents()
-        pasteboard.setString(processedText, forType: .string)
-        // Snapshot the changeCount our write produced. The delayed restore below only fires
-        // if the clipboard still holds this exact write — see the restore guard for why.
-        let ourChangeCount = pasteboard.changeCount
-        ClipboardPasteCoordinator.shared.recordWrite(
-            changeCount: ourChangeCount,
-            for: clipboardLease
-        )
+        let didWrite = pasteboard.setString(processedText, forType: .string)
+        let changeCount = pasteboard.changeCount
+        coordinator.recordWrite(changeCount: changeCount, for: lease)
 
-        // Give the pasteboard-server (pbs) write time to propagate cross-process before posting Cmd+V.
-        // insertText runs on a background GCD queue with no run loop, so the write to pbs is not
-        // guaranteed flushed the instant setString returns. A same-process read (the verify below)
-        // is served from our local cache and can report success while pbs still holds the OLD value,
-        // so it can't be trusted as a propagation signal — we need a real minimum settle here.
-        // Without it, Cmd+V races the write and the target pastes stale clipboard content.
-        // changeCount polling can't detect cross-process visibility (our own writes bump it locally),
-        // so a bounded fixed settle is the reliable tool. Kept small to preserve expansion snappiness.
-        Thread.sleep(forTimeInterval: resolvedCategory == .discord || resolvedCategory == .virtualMachine || resolvedCategory == .remoteDesktop ? 0.045 : 0.025)
+        guard didWrite, Self.settlePasteboardWrite(category: category, ourChangeCount: changeCount),
+              pasteboard.string(forType: .string) == processedText, target.isCurrent else { return }
 
-        // Safety check: verify our content is actually on the pasteboard before pasting.
-        // If another process (e.g., terminal shell integration) raced us, bail out rather
-        // than paste stale clipboard content.
-        if pasteboard.string(forType: .string) != processedText {
-            #if DEBUG
-            print("[TextReplacementService] ⚠️ Pasteboard write did not settle — aborting paste to avoid stale content")
-            #endif
-            ClipboardPasteCoordinator.shared.restoreNow(clipboardLease)
-            isPerformingExpansion = false
+        // Waiting for a prior lease and preparing the clipboard can take hundreds of milliseconds.
+        // Leave the command intact until the paste is ready and its target is still current.
+        if replaceTrigger && !deleteLastCharacters(count: command.count, category: category, target: target) {
             return
         }
+        let undo = replaceTrigger && cursorPosition == nil
+            ? ExpansionUndo.shared.prepare(
+                command: command, replacement: processedText, target: target
+            )
+            : nil
+        guard ClipboardPasteCoordinator.postSyntheticPaste(interEventDelay: category.pasteDelay, while: {
+            pasteboard.changeCount == changeCount && target.isCurrent
+        }) else { return }
+        pasted = true
+        if category == .discord { usleep(5000) }
+        undo?()
+        UsageTracker.shared.recordUsage(for: command)
 
-        // Perform paste with appropriate timing
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
-            ClipboardPasteCoordinator.shared.restoreNow(clipboardLease)
-            isPerformingExpansion = false
-            return
+        // Resume typing before the delayed restore so fast, consecutive commands can start.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            self.endExpansion()
         }
-        if let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true),
-               let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
-               let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false),
-               let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false) {
 
-                cmdDown.flags = [.maskCommand, .maskNonCoalesced]
-                vDown.flags = [.maskCommand, .maskNonCoalesced]
-                vUp.flags = [.maskCommand, .maskNonCoalesced]
-                cmdUp.flags = .maskNonCoalesced
-                [cmdDown, vDown, vUp, cmdUp].forEach(ClipboardPasteCoordinator.markAsSynthetic)
-
-                // Convert TimeInterval to useconds_t
-                let delay = useconds_t(timingConfig.paste * 1_000_000)
-
-                // Execute paste command with appropriate delays
-                cmdDown.post(tap: .cghidEventTap)
-                usleep(delay)
-                vDown.post(tap: .cghidEventTap)
-                usleep(delay)
-                vUp.post(tap: .cghidEventTap)
-                usleep(delay)
-                cmdUp.post(tap: .cghidEventTap)
-
-                // Extra delay for Discord and similar apps to ensure paste completes (use cached category)
-                let extraDelay: useconds_t = resolvedCategory == .discord ? 5000 : 0  // 5ms extra for Discord
-                if extraDelay > 0 {
-                    usleep(extraDelay)
-                }
-
-                // Release expansion flag shortly after paste posted, decoupled from clipboard restore.
-                // Synthesized Cmd+V events already bypass handleKeyPress via maskCommand check upstream,
-                // so the flag does not need to span the 300ms clipboard restore window. Holding it that long
-                // drops user keystrokes during fast consecutive expansions (e.g. typing `;ggp;ggp` quickly).
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                    self?.isPerformingExpansion = false
-                }
-
-                // Plan D: adaptive cursorDelay per app category. Old hardcoded 0.2s was conservative
-                // worst-case; native apps settle paste in <30ms, so 0.05s is plenty with safety margin.
-                // Discord/VM/RemoteDesktop kept at 0.4s to avoid regressions in fragile environments.
-                let cursorDelay: TimeInterval
-                switch resolvedCategory {
-                case .discord, .virtualMachine, .remoteDesktop:
-                    cursorDelay = 0.4
-                case .browser, .electronApp, .terminal:
-                    cursorDelay = 0.08
-                case .ide:
-                    cursorDelay = 0.05
-                default:
-                    cursorDelay = 0.05
-                }
-
-                // restoreDelay must outlast how long the TARGET app takes to consume the synthesized
-                // Cmd+V. The paste is fire-and-forget: it only enqueues into the target's event stream.
-                // If we restore the old clipboard before the target reads it, Cmd+V pastes the restored
-                // (stale) content — the exact bug. After the target has been idle, it services injected
-                // events noticeably slower, so a short delay (the old 0.15s) loses the race. The restore
-                // guard below makes a generous delay safe: it skips the restore if you copied something
-                // new meanwhile, so holding the snippet on the clipboard longer never clobbers your copy.
-                let restoreDelay: TimeInterval
-                switch resolvedCategory {
-                case .discord, .virtualMachine, .remoteDesktop:
-                    restoreDelay = 0.6
-                default:
-                    restoreDelay = 0.5
-                }
-
-                // If cursor position is specified, move cursor to that position after paste is complete
-                if let position = cursorPosition {
-                    #if DEBUG
-                    print("[TextReplacementService] 📍 Will move cursor to position: \(position) (cursorDelay=\(Int(cursorDelay * 1000))ms)")
-                    #endif
-
-                    DispatchQueue.main.asyncAfter(deadline: .now() + cursorDelay) {
-                        self.universalCursorPositioning(source: source, position: position, textLength: processedText.count)
-
-                        // Restore clipboard after cursor positioning
-                        DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-                            // Only restore if the clipboard still holds our snippet write. A changed
-                            // changeCount means the user copied something new (or a later expansion ran)
-                            // — restoring would clobber it, so leave it alone. Restore uses the full
-                            // item backup so a non-text clipboard (image/file) the user had isn't lost.
-                            ClipboardPasteCoordinator.shared.restoreIfCurrent(clipboardLease)
-                        }
-                    }
-                } else {
-                    // No cursor position specified — restore clipboard
-                    DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-                        ClipboardPasteCoordinator.shared.restoreIfCurrent(clipboardLease)
-                    }
-                }
-            } else {
-                // CGEvent creation failed — reset flag to avoid permanent lockout
-                ClipboardPasteCoordinator.shared.restoreNow(clipboardLease)
-                isPerformingExpansion = false
-            }
-    }
-
-    // Universal cursor positioning method that works in most applications
-    private func universalCursorPositioning(source: CGEventSource, position: Int, textLength: Int) {
-        guard position > 0 && position <= textLength else { return }
-        
-        #if DEBUG
-        print("[TextReplacementService] 🎯 Using universal cursor positioning to position \(position) in text of length \(textLength)")
-        #endif
-        
-        // First, try to position using left arrow from the end (default paste position)
-        // This works better when text is inserted in the middle of existing content
-        // as it doesn't disrupt the surrounding text
-        
-        // Most applications will place cursor at the end of pasted text
-        // So we need to move left by (length - position) characters
-        let leftMovements = textLength - position
-        
-        if leftMovements > 0 {
-            // For reliability, do this in small batches with pauses
-            let batchSize = 10
-            let batches = leftMovements / batchSize
-            let remainder = leftMovements % batchSize
-            
-            if let leftDown = CGEvent(keyboardEventSource: source, virtualKey: 0x7B, keyDown: true),
-               let leftUp = CGEvent(keyboardEventSource: source, virtualKey: 0x7B, keyDown: false) {
-                
-                leftDown.flags = .maskNonCoalesced
-                leftUp.flags = .maskNonCoalesced
-                
-                // Move in batches for better reliability
-                for _ in 0..<batches {
-                    for _ in 0..<batchSize {
-                        leftDown.post(tap: .cghidEventTap)
-                        usleep(400)
-                        leftUp.post(tap: .cghidEventTap)
-                        usleep(400)
-                    }
-                    // Small pause between batches
-                    usleep(1000)
-                }
-                
-                // Handle remaining movements
-                for _ in 0..<remainder {
-                    leftDown.post(tap: .cghidEventTap)
-                    usleep(400)
-                    leftUp.post(tap: .cghidEventTap)
-                    usleep(400)
-                }
+        let slow = category == .discord || category == .virtualMachine || category == .remoteDesktop
+        let restoreDelay: TimeInterval = slow ? 0.6 : 0.5
+        let cursorDelay: TimeInterval
+        switch category {
+        case .discord, .virtualMachine, .remoteDesktop: cursorDelay = 0.4
+        case .browser, .electronApp, .terminal: cursorDelay = 0.08
+        default: cursorDelay = 0.05
+        }
+        let restoreClipboard = {
+            DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+                coordinator.restoreIfCurrent(lease)
             }
         }
+        if let position = cursorPosition {
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + cursorDelay) {
+                self.positionCursor(position: position, textLength: processedText.count, target: target)
+                restoreClipboard()
+            }
+        } else {
+            restoreClipboard()
+        }
     }
-    
-    // New method to process keywords while tracking cursor position
+
+    private func positionCursor(position: Int, textLength: Int, target: ExpansionTarget) {
+        guard position >= 0, position < textLength,
+              let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 0x7B, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0x7B, keyDown: false) else { return }
+
+        [down, up].forEach {
+            $0.flags = .maskNonCoalesced
+            ClipboardPasteCoordinator.markAsSynthetic($0)
+        }
+        for index in 0..<(textLength - position) {
+            guard target.isCurrent else { return }
+            down.post(tap: .cghidEventTap)
+            usleep(400)
+            up.post(tap: .cghidEventTap)
+            usleep(400)
+            if index % 10 == 9 { usleep(1000) }
+        }
+    }
+
+    // MARK: - Dynamic keywords
     private func processSpecialKeywordsWithCursor(
         _ text: String,
         cursorPosition: inout Int?,
         clipboardSnapshot: String?? = nil
     ) -> String {
         var processedText = text
-        
+
         // Check if text contains any special keywords
         if !text.contains("{") || !text.contains("}") {
             return text
         }
-        
-        #if DEBUG
-        print("[TextReplacementService] 🔄 Processing special keywords in text with cursor tracking")
-        if let pos = cursorPosition {
-            print("[TextReplacementService] 📍 Initial cursor position: \(pos)")
-        }
-        #endif
-        
+
         // Use cached regex
         guard let regex = TextReplacementService.keywordRegex else {
-            #if DEBUG
-            print("[TextReplacementService] ⚠️ Failed to use cached regex for special keywords")
-            #endif
             return text
         }
-        
+
         // Find all matches
         let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count))
-        
+
         // Process matches in reverse order to avoid range issues
         for match in matches.reversed() {
             guard let range = Range(match.range, in: processedText) else { continue }
             let keyword = String(processedText[range])
             let keywordStartPos = processedText.distance(from: processedText.startIndex, to: range.lowerBound)
             let keywordLength = keyword.count
-            
+
             // Get the keyword without braces
             let cleanKeyword = String(keyword.dropFirst().dropLast())
-            
-            #if DEBUG
-            print("[TextReplacementService] 🔑 Processing keyword: \(cleanKeyword) at position \(keywordStartPos)")
-            #endif
-            
+
             // Skip cursor keyword as it's handled separately
             if cleanKeyword == "cursor" {
                 // Store cursor position and remove the {cursor} marker
                 cursorPosition = keywordStartPos
                 processedText = processedText.replacingOccurrences(of: keyword, with: "", range: range)
-                
-                #if DEBUG
-                print("[TextReplacementService] 📍 Setting cursor position to: \(keywordStartPos)")
-                #endif
                 continue
             }
-            
+
             // Replace with appropriate value based on keyword
             let replacement = processKeyword(cleanKeyword, clipboardSnapshot: clipboardSnapshot)
-            
+
             // Check if this replacement affects cursor position
-            if let currentCursorPos = cursorPosition {
-                if keywordStartPos <= currentCursorPos {
-                    // Calculate cursor position adjustment
-                    let lengthDifference = replacement.count - keywordLength
-                    cursorPosition = currentCursorPos + lengthDifference
-                    
-                    #if DEBUG
-                    print("[TextReplacementService] 📏 Adjusting cursor position: \(currentCursorPos) → \(cursorPosition!)")
-                    print("[TextReplacementService] 📊 Keyword length: \(keywordLength), Replacement length: \(replacement.count), Difference: \(lengthDifference)")
-                    #endif
-                }
+            if let currentCursorPos = cursorPosition, keywordStartPos <= currentCursorPos {
+                cursorPosition = currentCursorPos + replacement.count - keywordLength
             }
-            
+
             // Replace in the text
             processedText = processedText.replacingOccurrences(of: keyword, with: replacement, range: range)
         }
-        
-        #if DEBUG
-        if let finalPos = cursorPosition {
-            print("[TextReplacementService] 📍 Final cursor position: \(finalPos)")
-        }
-        #endif
-        
+
         return processedText
     }
-    
+
     // Helper function to process individual keywords
     private func processKeyword(_ keyword: String, clipboardSnapshot: String?? = nil) -> String {
         let lowercased = keyword.lowercased()
@@ -1292,7 +789,7 @@ class TextReplacementService {
             return "{\(keyword)}"
         }
     }
-    
+
     // Keyword-only processing (no {cursor} handling). Exposed so rich-content text
     // blocks can resolve dynamic keywords ({time}, {uuid}, …) on the paste path.
     func processSpecialKeywords(_ text: String) -> String {
@@ -1308,7 +805,7 @@ class TextReplacementService {
             clipboardSnapshot: .some(clipboardSnapshot)
         )
     }
-    
+
     /// Disable App Nap for as long as we monitor keystrokes. The user-initiated tier keeps
     /// the app at full QoS (no timer coalescing, XPC connections stay warm) so pasteboard
     /// writes propagate before the synthesized Cmd+V fires. Idempotent — safe to call repeatedly.
@@ -1337,15 +834,9 @@ class TextReplacementService {
             print("[TextReplacementService] Already monitoring")
             return
         }
-        
+
         isMonitoring = true
-        lastCharHandled = ""
-        lastCharHandledTime = 0
-        lastKeyCode = 0
-        lastKeyTime = 0
-        lastBufferActivityTime = 0
-        isPerformingExpansion = false
-        currentInputBuffer = ""
+        resetInputBuffer()
         beginActivityAssertion()
         setupKeyMonitor()
         print("[TextReplacementService] Started monitoring")
@@ -1390,10 +881,7 @@ class TextReplacementService {
 
         eventTap = nil
         runLoopSource = nil
-        currentInputBuffer = ""
-        lastCharHandled = ""
-        lastKeyCode = 0
-        lastKeyTime = 0
+        resetInputBuffer()
 
         // Clear accumulated monitoring data
         callbackExecutionTimes.removeAll()
@@ -1402,206 +890,46 @@ class TextReplacementService {
 
         print("[TextReplacementService] Stopped monitoring and cleaned up resources")
     }
-    
+
     func updateSnippets(_ snippets: [Snippet]) {
-        snippetQueue.async(flags: .barrier) {
-            var snippetDict = [String: String]()
-            let newTrie = TrieNode()
-            let newReversedTrie = ReversedCommandTrie()
-
-            for snippet in snippets {
-                snippetDict[snippet.command] = snippet.content
-                newTrie.insert(command: snippet.command, snippet: snippet)
-                newReversedTrie.insert(snippet)
-            }
-
-            self.snippets = snippets
-            self.snippetLookup = snippetDict
-            self.snippetTrie = newTrie
-
-            // Update cache with proper versioning
-            self.sortedSnippetsCache = snippets.sorted { $0.command.count > $1.command.count }
-            self.snippetsLastUpdated = Date()
-            self.snippetsCacheVersion += 1
-
-            // Update lock-free snapshots for the callback path (avoids snippetQueue.sync contention).
-            // reversedTrieSnapshot is what checkForCommands actually matches against; snippetSnapshot
-            // is kept for the DEBUG-only cross-check against the old linear scan (see checkForCommands).
-            self.snippetSnapshot = self.sortedSnippetsCache
-            self.reversedTrieSnapshot = newReversedTrie
-        }
-        
-        print("[TextReplacementService] Updated snippets: \(snippets.count) items")
-        if snippets.count < 10 {
-            print("[TextReplacementService] Available commands: \(snippets.map { $0.command }.joined(separator: ", "))")
-        } else {
-            print("[TextReplacementService] Updated \(snippets.count) commands")
+        snippetQueue.async {
+            let next = CommandMatcher(snippets)
+            self.bufferLock.lock()
+            let previous = self.matcher
+            self.matcher = next
+            self.bufferLock.unlock()
+            // Releasing a large trie can be expensive. Keep destruction outside the tap's lock.
+            withExtendedLifetime(previous) {}
         }
     }
-    
+
     func replaceText(in text: String) -> String {
         var result = text
-        
-        let sortedSnippets = snippetQueue.sync {
-            return sortedSnippetsCache.isEmpty ? snippets.sorted { $0.command.count > $1.command.count } : sortedSnippetsCache
+        let snippets = snippetQueue.sync { matcher.longestFirst }
+        for snippet in snippets where result.contains(snippet.command) {
+            let processedContent = processSpecialKeywords(snippet.content)
+            result = result.replacingOccurrences(of: snippet.command, with: processedContent)
+            UsageTracker.shared.recordUsage(for: snippet.command)
         }
-        
-        for snippet in sortedSnippets {
-            if result.contains(snippet.command) {
-                // Process special keywords in the snippet content before replacing
-                let processedContent = processSpecialKeywords(snippet.content)
-                result = result.replacingOccurrences(of: snippet.command, with: processedContent)
-
-                // Track usage (by command, not ID)
-                UsageTracker.shared.recordUsage(for: snippet.command)
-                
-                #if DEBUG
-                print("[TextReplacementService] Replaced command: \(snippet.command) with processed content")
-                #endif
-            }
-        }
-        
         return result
     }
-    
+
     func containsCommand(_ text: String) -> Bool {
-        return snippetQueue.sync {
-            if text.isEmpty || snippets.isEmpty {
-                return false
-            }
-            
-            // Use Trie for more efficient suffix checking
-            return snippetTrie.findMatchingSuffix(in: text) != nil
-        }
+        snippetQueue.sync { matcher.longestSuffixMatch(in: text) != nil }
     }
-    
+
     func getContentForCommand(_ command: String) -> String? {
-        return snippetQueue.sync {
-            if let content = snippetLookup[command] {
-                // Process special keywords in the content before returning
-                let processedContent = processSpecialKeywords(content)
-                #if DEBUG
-                print("[TextReplacementService] Found processed content for command: \(command)")
-                #endif
-                return processedContent
-            }
-            
-            #if DEBUG
-            print("[TextReplacementService] No content found for command: \(command)")
-            #endif
-            return nil
-        }
+        let content = snippetQueue.sync { matcher.contentByCommand[command] }
+        return content.map { processSpecialKeywords($0) }
     }
-    
+
     func processTextInput(_ text: String) -> String? {
-        #if DEBUG
-        print("[TextReplacementService] Processing text input: \(text)")
-        #endif
-        
-        return snippetQueue.sync {
-            // Use Trie for efficient lookup
-            if let snippet = snippetTrie.findMatchingSuffix(in: text) {
-                let prefixText = text.dropLast(snippet.command.count)
-                // Process special keywords in the content
-                let processedContent = processSpecialKeywords(snippet.content)
-                let result = String(prefixText) + processedContent
-                #if DEBUG
-                print("[TextReplacementService] Replaced command: \(snippet.command) with processed content")
-                #endif
-                return result
-            }
+        guard let snippet = snippetQueue.sync(execute: { matcher.longestSuffixMatch(in: text) }) else {
             return nil
         }
+        return String(text.dropLast(snippet.command.count)) + processSpecialKeywords(snippet.content)
     }
-    
-    func debugSnippets() {
-        print("[TextReplacementService] Current snippets:")
-        for snippet in snippets {
-            print("  - Command: '\(snippet.command)' -> Content: '\(snippet.content)'")
-        }
-    }
-    
-    // Direct snippet insertion for SearchView selection
-    func insertSnippetDirectly(_ snippet: Snippet) {
-        // Prevent concurrent clipboard operations with event-tap expansions
-        guard !isPerformingExpansion else {
-            print("[TextReplacementService] ⚠️ Skipping direct insert — expansion in progress")
-            return
-        }
-        isPerformingExpansion = true
 
-        print("[TextReplacementService] 🎯 Inserting snippet directly: \(snippet.command)")
-
-        // Snippets with custom metafields ({{field}}) must prompt for input first — same as the
-        // tap-triggered expansion path in checkForCommands. The search UI has already closed its
-        // window and re-activated the target app, so the frontmost app captured here is the paste
-        // target. Show the dialog, then paste the processed content into that app.
-        if MetafieldService.shared.containsMetafields(snippet.content) {
-            DispatchQueue.main.async {
-                MetafieldInputController.shared.savePreviousApp()
-                MetafieldInputController.shared.showInputDialog(for: snippet) { [weak self] processedContent, values in
-                    guard let self = self else { return }
-                    guard let processedContent = processedContent else {
-                        // User cancelled/closed the dialog — release the expansion guard.
-                        self.isPerformingExpansion = false
-                        return
-                    }
-
-                    UsageTracker.shared.recordUsage(for: snippet.command)
-
-                    // showInputDialog re-activates the target app (with its own settle delay) before
-                    // firing this completion on the main queue. Re-detect the category here since the
-                    // dialog changed the frontmost app, then move the paste work — which includes a
-                    // settle Thread.sleep and, for rich snippets, RTFD/PNG serialization — off the
-                    // main queue, matching the non-metafield direct path below.
-                    let category = EdgeCaseHandler.detectAppCategory()
-                    DispatchQueue.global(qos: .userInteractive).async {
-                        if snippet.hasRichContent {
-                            RichContentService.shared.insertRichContent(
-                                for: snippet,
-                                metafieldValues: values ?? [:]
-                            ) {
-                                self.isPerformingExpansion = false
-                            }
-                        } else {
-                            // insertText releases the expansion guard shortly after posting synthetic paste.
-                            self.insertText(processedContent, category: category)
-                        }
-                    }
-                }
-            }
-            return
-        }
-
-        // Route through the same background queue as tap-triggered expansion. This work includes
-        // a settle Thread.sleep (~25-45ms) and, for rich snippets, RTFD/PNG serialization of
-        // potentially full-size images — all of which used to run synchronously on the caller's
-        // thread (main, from the search UI), causing a visible UI hang.
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self = self else { return }
-
-            // Track usage (by command, not ID)
-            UsageTracker.shared.recordUsage(for: snippet.command)
-            print("[TextReplacementService] 📊 Recorded usage for snippet: \(snippet.command)")
-
-            // Route by hasRichContent (not first-block type) so mixed snippets whose
-            // first block is text still take the rich path and paste their images/files.
-            if snippet.hasRichContent {
-                RichContentService.shared.insertRichContent(for: snippet) {
-                    self.isPerformingExpansion = false
-                }
-                #if DEBUG
-                print("[TextReplacementService] 🖼️ Inserted rich content (\(snippet.actualContentType.displayName)) for: \(snippet.command)")
-                #endif
-            } else {
-                // Process the snippet content with placeholder handling
-                let processedContent = self.processSnippetWithPlaceholders(snippet.content)
-                // insertText releases the expansion guard shortly after posting synthetic paste.
-                self.insertText(processedContent)
-            }
-        }
-    }
-    
     // Process snippet content with interactive placeholder handling
     private func processSnippetWithPlaceholders(_ content: String) -> String {
         // Check if content has placeholders in the format [[placeholder:default]]
@@ -1609,13 +937,13 @@ class TextReplacementService {
         guard let regex = try? NSRegularExpression(pattern: placeholderPattern, options: []) else {
             return content
         }
-        
+
         let matches = regex.matches(in: content, options: [], range: NSRange(location: 0, length: content.utf16.count))
-        
+
         if matches.isEmpty {
             return content
         }
-        
+
         // Collect all placeholders
         var placeholders: [(name: String, defaultValue: String, range: NSRange)] = []
         for match in matches {
@@ -1626,7 +954,7 @@ class TextReplacementService {
                 placeholders.append((name: name, defaultValue: defaultValue, range: match.range))
             }
         }
-        
+
         // For now, replace with default values
         // In future, we can show a dialog to get user input
         var result = content
@@ -1635,7 +963,7 @@ class TextReplacementService {
                 result = result.replacingCharacters(in: range, with: placeholder.defaultValue)
             }
         }
-        
+
         // Dynamic keywords are resolved later by insertText from the lease's original clipboard snapshot.
         return result
     }
@@ -1646,9 +974,8 @@ class TextReplacementService {
 extension TextReplacementService {
     /// Sleep briefly (category-aware) so the pasteboard-server write propagates cross-process before
     /// a synthesized Cmd+V fires, then verify nothing else raced our write in the meantime. Shared by
-    /// every paste path (plain-text and rich content) — see insertText's original comment for why a
-    /// fixed settle is required instead of changeCount polling: our own writes bump changeCount locally
-    /// before pbs has flushed, so it can't signal cross-process propagation, only a same-process race.
+    /// every paste path (plain-text and rich content). Our writes bump changeCount locally before
+    /// the server flushes, so polling changeCount alone cannot signal cross-process propagation.
     /// Returns false if the pasteboard no longer holds our write (caller should abort + restore).
     static func settlePasteboardWrite(category: EdgeCaseHandler.AppCategory, ourChangeCount: Int) -> Bool {
         let delay: TimeInterval = (category == .discord || category == .virtualMachine || category == .remoteDesktop) ? 0.045 : 0.025

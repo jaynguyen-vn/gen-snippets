@@ -60,6 +60,7 @@ struct ShareExportSheet: View {
                 DSCloseButton {
                     presentationMode.wrappedValue.dismiss()
                 }
+                .disabled(isExporting)
             }
             .padding(.horizontal, DSSpacing.xxl)
             .padding(.vertical, DSSpacing.xl)
@@ -187,7 +188,7 @@ struct ShareExportSheet: View {
                     .font(.system(size: DSIconSize.sm))
                     .foregroundColor(DSColors.info)
 
-                Text("The exported file can be shared with others. They can import it using the Import button in GenSnippets.")
+                Text("The export includes all attached images and files. Anyone with the JSON file can read them.")
                     .font(DSTypography.bodySmall)
                     .foregroundColor(DSColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -296,10 +297,11 @@ struct ShareExportSheet: View {
                     .buttonStyle(DSButtonStyle(.secondary))
                     .focusable(false)
                     .keyboardShortcut(.escape)
+                    .disabled(isExporting)
 
                     Spacer()
 
-                    Button("Export...") {
+                    Button(isExporting ? "Exporting..." : "Export...") {
                         exportToFile()
                     }
                     .buttonStyle(DSButtonStyle(.primary))
@@ -336,23 +338,31 @@ struct ShareExportSheet: View {
 
     private func exportToFile() {
         isExporting = true
-
-        // Generate export data
-        let shareData: ShareExportData
-        switch exportType {
-        case .category(let category):
-            shareData = shareService.exportCategory(category)
-        case .snippets(let ids):
-            shareData = shareService.exportSnippets(ids)
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let shareData: ShareExportData
+                switch exportType {
+                case .category(let category):
+                    shareData = try shareService.exportCategory(category)
+                case .snippets(let ids):
+                    shareData = try shareService.exportSnippets(ids)
+                }
+                DispatchQueue.main.async { chooseDestination(for: shareData) }
+            } catch {
+                DispatchQueue.main.async {
+                    isExporting = false
+                    viewState = .error(error.localizedDescription)
+                }
+            }
         }
+    }
 
-        // Generate filename
+    private func chooseDestination(for shareData: ShareExportData) {
         let filename = shareService.generateExportFilename(
             categoryName: shareData.categoryName,
             snippetCount: shareData.snippets.count
         )
 
-        // Show save panel
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.json]
         savePanel.nameFieldStringValue = filename
@@ -360,18 +370,21 @@ struct ShareExportSheet: View {
         savePanel.canCreateDirectories = true
 
         savePanel.begin { result in
-            isExporting = false
-
-            if result == .OK, let url = savePanel.url {
+            guard result == .OK, let url = savePanel.url else {
+                isExporting = false
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let tempURL = try shareService.writeToFile(shareData, filename: filename)
-                    try FileManager.default.moveItem(at: tempURL, to: url)
-                    exportedFileURL = url
-                    withAnimation {
+                    try shareService.writeToFile(shareData, to: url)
+                    DispatchQueue.main.async {
+                        isExporting = false
+                        exportedFileURL = url
                         viewState = .success
                     }
                 } catch {
-                    withAnimation {
+                    DispatchQueue.main.async {
+                        isExporting = false
                         viewState = .error(error.localizedDescription)
                     }
                 }

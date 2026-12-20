@@ -89,16 +89,19 @@ class GlobalHotkeyManager: ObservableObject {
         registerHotkey()
     }
     
+    static let defaultShortcut: (keyCode: Int, modifiers: NSEvent.ModifierFlags) = (14, [.option, .command])
+
+    static func searchShortcut(in defaults: UserDefaults = .standard) -> (keyCode: Int, modifiers: NSEvent.ModifierFlags) {
+        // Key code zero is the letter A. Only a missing key should use the default.
+        let code = defaults.object(forKey: "SearchShortcutKeyCode") as? Int ?? defaultShortcut.keyCode
+        let value = defaults.integer(forKey: "SearchShortcutModifiers")
+        return (code, value > 0 ? NSEvent.ModifierFlags(rawValue: UInt(value)) : defaultShortcut.modifiers)
+    }
+
     private func registerHotkey() {
         unregisterHotkey()
 
-        // Get custom shortcut from UserDefaults. Detect "not set" via object(forKey:) == nil rather
-        // than keyCode == 0 — keyCode 0 is the letter A, so that sentinel made A unusable as a
-        // custom shortcut key.
-        let hasCustomKeyCode = UserDefaults.standard.object(forKey: "SearchShortcutKeyCode") != nil
-        let finalKeyCode = hasCustomKeyCode ? UserDefaults.standard.integer(forKey: "SearchShortcutKeyCode") : 14 // Default: E key (keyCode 14)
-        let modifierValue = UserDefaults.standard.integer(forKey: "SearchShortcutModifiers")
-        let finalModifiers = modifierValue == 0 ? [NSEvent.ModifierFlags.option, NSEvent.ModifierFlags.command] : NSEvent.ModifierFlags(rawValue: UInt(modifierValue))
+        let (finalKeyCode, finalModifiers) = Self.searchShortcut()
 
         // A Carbon hot key swallows the keystroke. The NSEvent global monitor below only observes
         // it, so the frontmost app still receives the key: a terminal that reports keys as CSI-u

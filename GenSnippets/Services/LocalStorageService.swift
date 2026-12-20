@@ -1,397 +1,183 @@
 import Foundation
-import Combine
 
-class LocalStorageService {
-    static let shared = LocalStorageService()
-    
+/// The serial queue owns the cache, the delayed write and the revision used by restore.
+final class LocalStorageService {
+    static let shared = LocalStorageService(
+        defaults: .standard, directory: RichContentService.shared.richContentDirectory
+    )
+
     private let categoriesKey = "localCategories"
     private let snippetsKey = "localSnippets"
-    private let documentsDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-    
-    // Batch save timer. Touched from deinit/forceSave (capture-then-async-invalidate, same
-    // convention used throughout this codebase e.g. TextReplacementService/GlobalHotkeyManager)
-    // and from scheduleSave's main-thread closures. Technically unsynchronized across those paths,
-    // but LocalStorageService is a permanent-lifetime singleton (`shared`) whose deinit never
-    // realistically runs, so this is a documented non-issue rather than a live race.
-    private var saveTimer: Timer?
-    private let saveQueue = DispatchQueue(label: "com.gensnippets.storage", attributes: .concurrent)
-    
-    // Cached data with size limits
-    private var cachedCategories: [Category]?
-    private var cachedSnippets: [Snippet]?
-    private var pendingCategorySave = false
-    private var pendingSnippetSave = false
-    private let maxCacheSize = 1000 // Limit cache size to prevent unbounded growth
-    
-    private init() {
-        // Load initial data into cache
-        _ = loadCategories()
-        _ = loadSnippets()
-    }
-    
-    deinit {
-        // Perform any pending saves
-        performPendingSaves()
+    private let defaults: UserDefaults
+    let attachments: PortableAttachments
+    private let queue = DispatchQueue(label: "com.gensnippets.storage")
+    private var categories: [Category] = []
+    private var snippets: [Snippet] = []
+    private var pendingSave: DispatchWorkItem?
+    private var revision: UInt64 = 0
+    private var loadedSuccessfully = true
+    var isLibraryAvailable: Bool { queue.sync { loadedSuccessfully } }
 
-        // Capture timer reference to avoid sync deadlock
-        let timer = saveTimer
-        saveTimer = nil
-
-        // Invalidate timer on main thread without blocking
-        if Thread.isMainThread {
-            timer?.invalidate()
-        } else {
-            DispatchQueue.main.async {
-                timer?.invalidate()
-            }
-        }
-    }
-    
-    // MARK: - Categories
-    func saveCategories(_ categories: [Category]) {
-        saveQueue.async(flags: .barrier) {
-            self.cachedCategories = categories
-            self.pendingCategorySave = true
-            self.scheduleSave()
-        }
-    }
-    
-    private func performCategorySave(_ categories: [Category]) {
+    init(defaults: UserDefaults, directory: URL) {
+        self.defaults = defaults
+        attachments = PortableAttachments(directory: directory)
         do {
-            let encoded = try JSONEncoder().encode(categories)
-            UserDefaults.standard.set(encoded, forKey: categoriesKey)
-            print("[LocalStorage] Saved \(categories.count) categories")
+            if defaults.object(forKey: categoriesKey) != nil {
+                guard let data = defaults.data(forKey: categoriesKey) else { throw BackupError.invalidLibrary }
+                categories = try JSONDecoder().decode([Category].self, from: data)
+            }
+            if defaults.object(forKey: snippetsKey) != nil {
+                guard let data = defaults.data(forKey: snippetsKey) else { throw BackupError.invalidLibrary }
+                snippets = try JSONDecoder().decode([Snippet].self, from: data)
+            }
+            try Self.validate(categories: categories, snippets: snippets)
         } catch {
-            print("[LocalStorage] Failed to save categories: \(error)")
+            // Never treat a damaged library as a successful empty load and sweep its files.
+            snippets = []
+            categories = []
+            loadedSuccessfully = false
+            print("[LocalStorage] Invalid library. Automatic writes and cleanup disabled.")
         }
     }
-    
-    func loadCategories() -> [Category] {
-        // First, check cache with concurrent read
-        let cached: [Category]? = saveQueue.sync { cachedCategories }
-        if let cached = cached {
-            return cached
-        }
 
-        // Cache miss - use barrier to load and update cache atomically
-        return saveQueue.sync(flags: .barrier) {
-            // Double-check cache in case another thread loaded it
-            if let cached = cachedCategories {
-                return cached
+    func loadCategories() -> [Category] { queue.sync { categories } }
+    func loadSnippets() -> [Snippet] { queue.sync { snippets } }
+
+    func saveCategories(_ values: [Category]) {
+        queue.sync {
+            guard loadedSuccessfully else { return }
+            categories = values
+            scheduleSave()
+        }
+    }
+
+    func createCategory(_ category: Category) -> Category? {
+        queue.sync {
+            guard loadedSuccessfully else { return nil }
+            categories.append(category)
+            scheduleSave()
+            return category
+        }
+    }
+
+    func updateCategory(_ id: String, _ category: Category) -> Category? {
+        queue.sync {
+            guard loadedSuccessfully, let index = categories.firstIndex(where: { $0.id == id }) else { return nil }
+            categories[index] = category
+            scheduleSave()
+            return category
+        }
+    }
+
+    func deleteCategory(_ id: String) -> Bool {
+        queue.sync {
+            guard loadedSuccessfully, let index = categories.firstIndex(where: { $0.id == id }) else {
+                return false
             }
-
-            if let data = UserDefaults.standard.data(forKey: categoriesKey) {
-                do {
-                    let decoded = try JSONDecoder().decode([Category].self, from: data)
-                    // Validate decoded data
-                    let validCategories = decoded.filter { !$0.id.isEmpty && !$0.name.isEmpty }
-                    cachedCategories = validCategories
-                    print("[LocalStorage] Loaded \(validCategories.count) categories")
-                    return validCategories
-                } catch {
-                    print("[LocalStorage] Failed to decode categories: \(error)")
-                }
+            categories.remove(at: index)
+            for i in snippets.indices where snippets[i].categoryId == id {
+                snippets[i].categoryId = nil
             }
-            cachedCategories = []
-            return []
-        }
-    }
-    
-    func createCategory(_ category: Category) -> Category {
-        var categories = loadCategories()
-        categories.append(category)
-        saveCategories(categories)
-        return category
-    }
-    
-    func updateCategory(_ categoryId: String, _ updatedCategory: Category) -> Category? {
-        var categories = loadCategories()
-        if let index = categories.firstIndex(where: { $0.id == categoryId }) {
-            categories[index] = updatedCategory
-            saveCategories(categories)
-            return updatedCategory
-        }
-        return nil
-    }
-    
-    func deleteCategory(_ categoryId: String) -> Bool {
-        print("[LocalStorageService] deleteCategory called with ID: \(categoryId)")
-        var categories = loadCategories()
-        let beforeCount = categories.count
-        let categoryName = categories.first(where: { $0.id == categoryId })?.name ?? "unknown"
-        print("[LocalStorageService] Found category to delete: \(categoryName), current categories count: \(beforeCount)")
-        
-        categories.removeAll { $0.id == categoryId }
-        let afterCount = categories.count
-        print("[LocalStorageService] After removal, categories count: \(afterCount) (removed \(beforeCount - afterCount) categories)")
-        
-        saveCategories(categories)
-        
-        // Delete all snippets and their rich content files from this category
-        var snippets = loadSnippets()
-        let snippetsBeforeCount = snippets.count
-        let toDelete = snippets.filter { $0.categoryId == categoryId }
-        for snippet in toDelete {
-            RichContentService.shared.deleteRichContent(for: snippet.id)
-        }
-        snippets.removeAll { $0.categoryId == categoryId }
-        let deletedCount = snippetsBeforeCount - snippets.count
-        print("[LocalStorageService] Deleted \(deletedCount) snippets from category")
-        saveSnippets(snippets)
-        
-        return true
-    }
-    
-    // MARK: - Snippets
-    func saveSnippets(_ snippets: [Snippet]) {
-        saveQueue.async(flags: .barrier) {
-            self.cachedSnippets = snippets
-            self.pendingSnippetSave = true
-            self.scheduleSave()
-        }
-    }
-    
-    private func performSnippetSave(_ snippets: [Snippet]) {
-        do {
-            let encoded = try JSONEncoder().encode(snippets)
-            UserDefaults.standard.set(encoded, forKey: snippetsKey)
-            print("[LocalStorage] Saved \(snippets.count) snippets")
-        } catch {
-            print("[LocalStorage] Failed to save snippets: \(error)")
-        }
-    }
-    
-    func loadSnippets() -> [Snippet] {
-        // First, check cache with concurrent read
-        let cached: [Snippet]? = saveQueue.sync { cachedSnippets }
-        if let cached = cached {
-            return cached
-        }
-
-        // Cache miss - use barrier to load and update cache atomically
-        return saveQueue.sync(flags: .barrier) {
-            // Double-check cache in case another thread loaded it
-            if let cached = cachedSnippets {
-                return cached
-            }
-
-            if let data = UserDefaults.standard.data(forKey: snippetsKey) {
-                do {
-                    let decoded = try JSONDecoder().decode([Snippet].self, from: data)
-                    // Validate decoded data. No truncation here — a hard cap silently dropped
-                    // snippets past maxCacheSize and the truncated list got persisted back,
-                    // permanently losing data for larger libraries.
-                    let validSnippets = decoded.filter { !$0.id.isEmpty && !$0.command.isEmpty }
-                    if validSnippets.count > maxCacheSize {
-                        print("[LocalStorage] Note: \(validSnippets.count) snippets loaded (above soft threshold \(maxCacheSize), keeping all)")
-                    }
-                    cachedSnippets = validSnippets
-                    print("[LocalStorage] Loaded \(validSnippets.count) snippets")
-                    return validSnippets
-                } catch {
-                    print("[LocalStorage] Failed to decode snippets: \(error)")
-                }
-            }
-            cachedSnippets = []
-            return []
-        }
-    }
-    
-    func createSnippet(_ snippet: Snippet) -> Snippet {
-        var snippets = loadSnippets()
-        snippets.append(snippet)
-        saveSnippets(snippets)
-        return snippet
-    }
-    
-    func updateSnippet(_ snippetId: String, _ updatedSnippet: Snippet) -> Snippet? {
-        var snippets = loadSnippets()
-        if let index = snippets.firstIndex(where: { $0.id == snippetId }) {
-            snippets[index] = updatedSnippet
-            saveSnippets(snippets)
-            return updatedSnippet
-        }
-        return nil
-    }
-    
-    func deleteSnippet(_ snippetId: String) -> Bool {
-        var snippets = loadSnippets()
-        snippets.removeAll { $0.id == snippetId }
-        saveSnippets(snippets)
-        return true
-    }
-    
-    // MARK: - Export/Import
-    struct ExportData: Codable {
-        let categories: [Category]
-        let snippets: [Snippet]
-        let exportDate: Date
-        let version: String
-    }
-    
-    func exportData() -> URL? {
-        let categories = loadCategories()
-        let snippets = loadSnippets()
-
-        // Convert image file paths to Base64 for portable export
-        let portableSnippets = snippets.map { snippet -> Snippet in
-            guard let items = snippet.richContentItems, !items.isEmpty else { return snippet }
-            let convertedItems = items.map { RichContentService.shared.imageItemToBase64($0) }
-            if convertedItems == items { return snippet }
-            return Snippet(
-                _id: snippet.id, command: snippet.command, content: snippet.content,
-                description: snippet.description, categoryId: snippet.categoryId,
-                userId: snippet.userId, isDeleted: snippet.isDeleted,
-                createdAt: snippet.createdAt, updatedAt: snippet.updatedAt,
-                contentType: snippet.contentType, richContentData: snippet.richContentData,
-                richContentMimeType: snippet.richContentMimeType, richContentItems: convertedItems
-            )
-        }
-
-        let exportData = ExportData(
-            categories: categories,
-            snippets: portableSnippets,
-            exportDate: Date(),
-            version: "1.0"
-        )
-        
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .prettyPrinted
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(exportData)
-            
-            let fileName = "GenSnippets_Export_\(Date().timeIntervalSince1970).json"
-            let fileURL = documentsDirectory.appendingPathComponent(fileName)
-            
-            try data.write(to: fileURL)
-            print("[LocalStorage] Exported data to: \(fileURL.path)")
-            return fileURL
-        } catch {
-            print("[LocalStorage] Export failed: \(error)")
-            return nil
-        }
-    }
-    
-    func importData(from url: URL) -> Bool {
-        do {
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let exportData = try decoder.decode(ExportData.self, from: data)
-
-            // Convert Base64 images to file-based storage
-            let convertedSnippets = exportData.snippets.map { snippet -> Snippet in
-                guard let items = snippet.richContentItems, !items.isEmpty else { return snippet }
-                let convertedItems = items.map {
-                    RichContentService.shared.imageItemFromBase64($0, snippetId: snippet.id)
-                }
-                if convertedItems == items { return snippet }
-                return Snippet(
-                    _id: snippet.id, command: snippet.command, content: snippet.content,
-                    description: snippet.description, categoryId: snippet.categoryId,
-                    userId: snippet.userId, isDeleted: snippet.isDeleted,
-                    createdAt: snippet.createdAt, updatedAt: snippet.updatedAt,
-                    contentType: snippet.contentType, richContentData: snippet.richContentData,
-                    richContentMimeType: snippet.richContentMimeType, richContentItems: convertedItems
-                )
-            }
-
-            // Save imported data
-            saveCategories(exportData.categories)
-            saveSnippets(convertedSnippets)
-
-            print("[LocalStorage] Imported \(exportData.categories.count) categories and \(convertedSnippets.count) snippets")
+            scheduleSave()
             return true
-        } catch {
-            print("[LocalStorage] Import failed: \(error)")
-            return false
         }
     }
-    
-    // MARK: - Clear All Data
+
+    func saveSnippets(_ values: [Snippet]) {
+        queue.sync {
+            guard loadedSuccessfully else { return }
+            snippets = values
+            scheduleSave()
+        }
+    }
+
+    func createSnippet(_ snippet: Snippet) -> Snippet? {
+        queue.sync {
+            guard loadedSuccessfully else { return nil }
+            snippets.append(snippet)
+            scheduleSave()
+            return snippet
+        }
+    }
+
+    func updateSnippet(_ id: String, _ snippet: Snippet) -> Snippet? {
+        queue.sync {
+            guard loadedSuccessfully, let index = snippets.firstIndex(where: { $0.id == id }) else { return nil }
+            snippets[index] = snippet
+            scheduleSave()
+            return snippet
+        }
+    }
+
+    func deleteSnippet(_ id: String) -> Bool {
+        queue.sync {
+            guard loadedSuccessfully, let index = snippets.firstIndex(where: { $0.id == id }) else { return false }
+            snippets.remove(at: index)
+            scheduleSave()
+            return true
+        }
+    }
+
     func clearAllData() {
-        saveQueue.async(flags: .barrier) {
-            // Clear cached data
-            self.cachedCategories = []
-            self.cachedSnippets = []
-            
-            // Clear from UserDefaults
-            UserDefaults.standard.removeObject(forKey: self.categoriesKey)
-            UserDefaults.standard.removeObject(forKey: self.snippetsKey)
-            
-            print("[LocalStorage] Cleared all data")
+        queue.sync {
+            guard loadedSuccessfully else { return }
+            pendingSave?.cancel()
+            pendingSave = nil
+            categories = []
+            snippets = []
+            revision &+= 1
+            defaults.removeObject(forKey: categoriesKey)
+            defaults.removeObject(forKey: snippetsKey)
         }
     }
-    
-    // MARK: - Batch Save Management
+
     private func scheduleSave() {
-        // Ensure timer operations happen on main thread
-        let setupTimer = { [weak self] in
-            // IMPORTANT: Always invalidate existing timer before creating new one
-            self?.saveTimer?.invalidate()
-            self?.saveTimer = nil
+        revision &+= 1
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flush() }
+        pendingSave = work
+        queue.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
 
-            // Schedule new save after 0.5 seconds
-            self?.saveTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
-                self?.performPendingSaves()
-                self?.saveTimer = nil // Clear reference after execution
-            }
-        }
-
-        if Thread.isMainThread {
-            setupTimer()
-        } else {
-            DispatchQueue.main.async {
-                setupTimer()
-            }
+    private func flush() {
+        guard pendingSave != nil, loadedSuccessfully else { return }
+        do {
+            try persist(categories: categories, snippets: snippets)
+        } catch {
+            print("[LocalStorage] Could not encode library: \(error)")
         }
     }
-    
-    private func performPendingSaves() {
-        saveQueue.async(flags: .barrier) {
-            if self.pendingCategorySave, let categories = self.cachedCategories {
-                self.performCategorySave(categories)
-                self.pendingCategorySave = false
-            }
-            
-            if self.pendingSnippetSave, let snippets = self.cachedSnippets {
-                self.performSnippetSave(snippets)
-                self.pendingSnippetSave = false
-            }
+
+    private func persist(categories: [Category], snippets: [Snippet]) throws {
+        let encodedCategories = try JSONEncoder().encode(categories)
+        let encodedSnippets = try JSONEncoder().encode(snippets)
+        defaults.set(encodedSnippets, forKey: snippetsKey)
+        defaults.set(encodedCategories, forKey: categoriesKey)
+        pendingSave?.cancel()
+        pendingSave = nil
+    }
+
+    func forceSave() { queue.sync { flush() } }
+    func generateId() -> String { UUID().uuidString }
+
+    func snapshot() throws -> ExportData {
+        try queue.sync {
+            guard loadedSuccessfully else { throw BackupError.invalidLibrary }
+            return ExportData(categories: categories, snippets: snippets, exportDate: Date(), version: "2.0")
         }
     }
-    
-    // Force save immediately without waiting for timer
-    func forceSave() {
-        // Capture timer reference to avoid sync deadlock
-        let timer = saveTimer
-        saveTimer = nil
 
-        // Invalidate timer on main thread without blocking
-        if Thread.isMainThread {
-            timer?.invalidate()
-        } else {
-            DispatchQueue.main.async {
-                timer?.invalidate()
-            }
+    var currentRevision: UInt64 { queue.sync { revision } }
+
+    /// Commit only after every attachment is available. Do not race an edit made during restore.
+    func replaceLibrary(categories: [Category], snippets: [Snippet], expectedRevision: UInt64) throws {
+        try queue.sync {
+            guard revision == expectedRevision else { throw BackupError.libraryChanged }
+            try persist(categories: categories, snippets: snippets)
+            self.categories = categories
+            self.snippets = snippets
+            revision &+= 1
+            loadedSuccessfully = true
         }
-
-        saveQueue.sync(flags: .barrier) {
-            if self.pendingCategorySave, let categories = self.cachedCategories {
-                self.performCategorySave(categories)
-                self.pendingCategorySave = false
-            }
-
-            if self.pendingSnippetSave, let snippets = self.cachedSnippets {
-                self.performSnippetSave(snippets)
-                self.pendingSnippetSave = false
-            }
-        }
-    }
-    
-    // Helper to generate unique IDs
-    func generateId() -> String {
-        return UUID().uuidString
     }
 }
