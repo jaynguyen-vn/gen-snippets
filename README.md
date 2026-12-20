@@ -28,7 +28,7 @@ GenSnippets is a lightweight macOS application for system-wide text expansion. I
 ## Features
 
 ### Core Functionality
-- **System-wide Text Replacement** - Works in any application across macOS using CGEvent monitoring
+- **System-wide Text Replacement** - Expand commands in supported macOS apps using CGEvent monitoring
 - **Images & Files** - Snippets can carry images and files alongside text, such as a payment QR code or a PDF you send often
 - **Category Management** - Organize snippets into custom categories with alphabetical sorting
 - **Smart Command Matching** - Trie data structure provides O(m) lookup performance
@@ -43,12 +43,12 @@ GenSnippets is a lightweight macOS application for system-wide text expansion. I
 - **Menu Bar Integration** - Quick access from the system menu bar with snippet count
 - **Native macOS Design** - Built with SwiftUI for a seamless experience
 - **Stays Out of the Way** - Lives in the menu bar; the Dock icon only shows while the main window is open
-- **Quick Search** - Global hotkey (default: Cmd+Option+E) opens instant snippet search
+- **Quick Search** - Press Cmd+Option+E by default. Star a snippet to pin it above recently used commands.
 - **Customizable Shortcut** - Change the Quick Search hotkey in Settings
 
 ### Data Management
 - **Local-only Data** - Everything is stored on your Mac: snippets in UserDefaults with batch saving, images and files in Application Support
-- **Export/Import** - Backup and share your snippet collections as JSON
+- **Backup & Restore** - Save portable JSON with images, documents and file attachments. Keep up to seven local versions.
 - **Privacy-First** - Your snippets never leave your device; the only network request is the daily update check
 - **Optimized Storage** - Caching layer with batch operations for performance
 
@@ -155,6 +155,14 @@ xcodebuild -project GenSnippets.xcodeproj -scheme "GenSnippets" -configuration R
 open ~/Library/Developer/Xcode/DerivedData/GenSnippets-*/Build/Products/Debug/GenSnippets.app
 ```
 
+### Running tests
+
+```bash
+xcodebuild -project GenSnippets.xcodeproj -scheme GenSnippets -destination 'platform=macOS' test
+```
+
+The hosted test bundle skips normal app startup, including keyboard monitoring, hotkeys, updates and cleanup of library files. Storage tests use temporary folders and separate preferences. Before release, also test focus changes, rapid typing, clipboard restoration and Esc in real text fields on macOS 12 and a current macOS version.
+
 ## Getting Started
 
 ### First Launch
@@ -170,6 +178,15 @@ open ~/Library/Developer/Xcode/DerivedData/GenSnippets-*/Build/Products/Debug/Ge
    - Open any application (TextEdit, Safari, etc.)
    - Type your command trigger
    - Watch it instantly replace with your snippet!
+
+### Control automatic expansion
+
+Use commands of 2–50 characters. Choose a unique trigger. If both `;em` and `;email` exist, the shorter command can expand before you finish typing the longer one. The editor warns about this overlap.
+
+- Use **Pause** from the menu bar or Settings for 5 minutes, 30 minutes or until you choose **Resume**.
+- In **Settings → Excluded Apps**, select **Add App…** to disable automatic expansion in specific apps. Quick Search stays available while paused or excluded.
+- In a supported text field, press **Esc** within three seconds of a typed plain-text expansion to put the trigger back. Do this before typing anything else or clicking. This requires macOS Accessibility support for reading and replacing the exact range. It skips files, rich text, prompts, custom cursor placement and manual inserts. The app also receives Esc.
+- Quick Search uses **↑**, **↓** and **Enter** to insert the selected snippet. Use the star to toggle a favorite. Recent usage follows the command, while favorites follow the snippet ID.
 
 ### Organizing Snippets
 
@@ -228,15 +245,26 @@ Categories help you organize related snippets:
   defaults write Jay8448.Gen-Snippets SUEnableAutomaticChecks -bool false
   ```
 
+### Backup and recovery
+
+Open **Backup/Restore Data** in the Categories toolbar. Daily Backups is on by default while the app runs. The seven most recent daily and pre-restore copies share one local history. Turning off daily backups keeps the existing files. **Clear Library** also leaves backups in place.
+
+- **Export to File…** saves categories, snippets and attachment bytes. Save a separate copy outside this Mac for recovery after device loss. The JSON is unencrypted. Protect it like the original files.
+- **Restore Version…** or **Choose File…** previews a full replacement. Check both counts before confirming. GenSnippets tries to save your current library first. If this fails, cancel to keep your current data or explicitly choose to proceed without a safety copy.
+- **Import Shared Snippets** adds selected snippets with conflict resolution. Use this when you want to keep unrelated snippets. Use the updated app on both Macs for file attachments.
+- Older exports may reference files on the original Mac. If a file is missing, reopen the library on that Mac, reattach the missing item and export again. A JSON file containing only a path cannot reconstruct the file.
+- Backups cover library content. Preferences, favorites and usage history stay on the current Mac.
+
 ### Data Storage
 
 Local data is stored in:
 ```
 ~/Library/Preferences/Jay8448.Gen-Snippets.plist    # Snippets, categories, settings
-~/Library/Application Support/GenSnippets/RichContent/  # Images, files (since v2.8.0)
+~/Library/Application Support/GenSnippets/RichContent/  # Images, inline documents and files
+~/Library/Application Support/GenSnippets/Backups/      # Daily and pre-restore copies
 ```
 
-Moving the app to the Trash leaves these behind. To remove GenSnippets completely, delete both as well.
+Moving the app to the Trash leaves these behind. To remove GenSnippets completely, remove the preferences file and both folders after saving anything you need.
 
 ## Architecture
 
@@ -252,6 +280,7 @@ Moving the app to the Trash leaves these behind. To remove GenSnippets completel
 **Services** handle business logic (singletons, thread-safe):
 - **TextReplacementService**: Core engine with a reversed-command trie for O(k) suffix matching (k = longest command length)
 - **LocalStorageService**: Batch-optimized UserDefaults with caching
+- **BackupHistory** manages daily versions and pre-restore copies. Backups and shared snippets use the same attachment codec.
 - **MetafieldService**: Dynamic placeholder parsing and input dialog
 - **RichContentService**: Sequential image/file/URL insertion (file-based storage)
 - **ClipboardPasteCoordinator**: Preserves the user clipboard and safely defers/replays physical Cmd+V during synthetic paste operations

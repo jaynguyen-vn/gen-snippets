@@ -3,8 +3,8 @@
 **Architecture Pattern:** MVVM + Service Layer with Event-Driven Communication
 **Concurrency Model:** Mixed DispatchQueue + NSLock + CGEvent system thread
 **Storage:** UserDefaults (JSON) with batch coalescing
-**Current Version:** 2.10.7
-**Last Updated:** August 20, 2026
+**Current Version:** 2.11.0
+**Last Updated:** December 20, 2026
 
 ---
 
@@ -30,7 +30,7 @@
 │  ┌──────────────────────────────────────────────────────┐  │
 │  │  Text Replacement Core                              │  │
 │  │  ├─ TextReplacementService (CGEvent tap)            │  │
-│  │  ├─ OptimizedSnippetMatcher (Trie + Bloom Filter)   │  │
+│  │  ├─ CommandMatcher (reversed trie)                  │  │
 │  │  ├─ MetafieldService ({{key:default}})             │  │
 │  │  ├─ RichContentService (images, files, URLs)        │  │
 │  │  └─ ClipboardPasteCoordinator (lease + replay)      │  │
@@ -40,7 +40,7 @@
 │  │  Data & Integration Services                         │  │
 │  │  ├─ LocalStorageService (UserDefaults + caching)     │  │
 │  │  ├─ ShareService (import/export)                     │  │
-│  │  └─ iCloudSyncService (disabled stub)                │  │
+│  │  └─ BackupHistory (local version retention)          │  │
 │  └──────────────────────────────────────────────────────┘  │
 │                                                              │
 │  ┌──────────────────────────────────────────────────────┐  │
@@ -58,7 +58,7 @@
 ┌─────────────────────────────────────────────────────────────┐
 │         Data Persistence Layer (UserDefaults)               │
 │  ~/Library/Preferences/Jay8448.Gen-Snippets.plist           │
-│  Keys: localSnippets, categories, snippetUsages             │
+│  Keys: localSnippets, localCategories, snippetUsageData_v2  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -68,401 +68,39 @@
 
 ### Text Replacement Pipeline
 
-```
-┌─────────────┐
-│ System      │ CGEvent keyboard event (character typed)
-│ Keyboard    │
-└──────┬──────┘
-       │
-       ↓
-┌─────────────────────────────────────────────────────────┐
-│ TextReplacementService.eventTap                          │
-│ (CGMachPort running on system event tap thread)          │
-│                                                          │
-│ 1. Capture keystroke (key code → character)              │
-│ 2. Add to rolling buffer (max 50 chars)                  │
-│ 3. Search Trie for suffix match (longest first)          │
-└──────┬──────────────────────────────────────────────────┘
-       │
-       ├─ NO MATCH
-       │  └─→ Event passes through, user sees typed char
-       │
-       └─ MATCH FOUND
-          │
-          ↓
-          ┌─────────────────────────────────────┐
-          │ 1. Delete command via backspace      │
-          │    (N CGEvent for each character)    │
-          └──────┬──────────────────────────────┘
-                 │
-                 ↓
-          ┌─────────────────────────────────────┐
-          │ 2. Handle metafields                │
-          │    (if {{...}} present)             │
-          │ MetafieldService.promptForValues()  │
-          │ User enters values in dialog        │
-          │ Substitute into replacement text    │
-          └──────┬──────────────────────────────┘
-                 │
-                 ↓
-          ┌─────────────────────────────────────┐
-          │ 3. RichContentService               │
-          │    (if image/file/URL)              │
-          │    Sequential paste events          │
-          └──────┬──────────────────────────────┘
-                 │
-                 ↓
-          ┌─────────────────────────────────────┐
-          │ 4. EdgeCaseHandler                  │
-          │    (app-specific timing)            │
-          │    - Discord: 5ms paste delay       │
-          │    - Terminal: simple mode          │
-          │    - Browser: 2ms paste delay       │
-          └──────┬──────────────────────────────┘
-                 │
-                 ↓
-          ┌─────────────────────────────────────┐
-          │ 5. Send replacement via CGEvent     │
-          │    through a serialized clipboard   │
-          │    lease with app-specific delays   │
-          │                                     │
-          │ Physical Cmd+V during the lease is  │
-          │ deferred; restore original clipboard│
-          │ then replay the tagged paste event  │
-          │ User sees replacement text          │
-          └──────┬──────────────────────────────┘
-                 │
-                 ↓
-          ┌─────────────────────────────────────┐
-          │ 6. Update usage tracking            │
-          │    LocalSnippetsViewModel           │
-          │    (command → increment counter)    │
-          │                                     │
-          │ 7. Trigger batch save               │
-          │    LocalStorageService              │
-          │    (0.5s coalescing)                │
-          └─────────────────────────────────────┘
-```
+1. `ExpansionPreferences` tracks the active process, pause deadline, excluded bundle IDs and Quick Search visibility. Changing the policy resets typed input. The event tap ignores synthetic keys and checks the cached policy before translating a key.
+2. [InputBuffer](../GenSnippets/Services/InputBuffer.swift) keeps up to 50 characters for 15 seconds. Clicks, navigation, shortcuts and application changes end a sequence. [CommandMatcher](../GenSnippets/Services/CommandMatcher.swift) walks a reversed trie to find the longest complete suffix. A shorter prefix can expand before the next key arrives, so editors warn about overlapping triggers.
+3. [TextReplacementService](../GenSnippets/Services/TextReplacementService.swift) starts one expansion at a time. It checks the original process, input revision and secure input before posting backspaces and pasting. Stopping an interrupted sequence cannot retract events already delivered to another process.
+4. Plain text and [rich content](../GenSnippets/Services/RichContentPaste.swift) share the clipboard coordinator. A lease preserves clipboard formats, detects external writes and defers a physical Cmd+V during temporary clipboard ownership. Replay checks the destination again.
+5. [ExpansionUndo](../GenSnippets/Services/ExpansionUndo.swift) allows Esc for three seconds after an eligible typed plain-text paste. Another key or click invalidates it. Undo requires the same focused Accessibility element, caret and exact UTF-16 text range. Native Cmd+Z remains available.
 
-### Data Flow (UI ↔ Services)
+### Quick Search and fields
 
-```
-User Action (Add/Edit/Delete Snippet)
-        │
-        ↓
-ThreeColumnView / AddSnippetSheet
-(User enters data, clicks Save)
-        │
-        ↓
-LocalSnippetsViewModel
-(@Published var snippets: [Snippet])
-        │
-        ├─ Update @Published property
-        │ (triggers SwiftUI re-render)
-        │
-        └─ Call NotificationCenter.post("snippetsDidChange")
-        │
-        ↓
-TextReplacementService
-(listener via NotificationCenter)
-        │
-        ├─ Reload snippets from ViewModel
-        ├─ Rebuild Trie data structure
-        └─ Update cached snippet index
-        │
-        ↓
-LocalStorageService
-(listener via NotificationCenter)
-        │
-        ├─ Schedule batch save
-        │  (0.5s coalescing timer)
-        │
-        ↓ [0.5s delay]
-        │
-        └─→ UserDefaults.set()
-            ~/Library/Preferences/Jay8448.Gen-Snippets.plist
-```
+[SnippetRanking](../GenSnippets/Models/SnippetRanking.swift) groups favorites by snippet ID, then recent commands and remaining matches. Selection follows the current ID across edits. Explicit search remains available while automatic expansion is paused or excluded.
 
-### Metafield (Custom Placeholder) Flow
+Quick Search and the metafield panel capture the initiating app and, when available, its focused Accessibility element. [ExpansionTarget](../GenSnippets/Services/ExpansionTarget.swift) can reactivate that app when GenSnippets owns focus. Switching to a third app cancels insertion. A new search invalidates the previous session.
 
-```
-User types trigger: "!hello"
-Snippet: "Hello {{name:John}}, welcome to {{company}}!"
-        │
-        ↓
-MetafieldService.extractMetafields()
-        │
-        ├─ Parse: {{name:John}} → field="name", default="John"
-        ├─ Parse: {{company}} → field="company", default=nil
-        │
-        ↓
-MetafieldService.promptForValues()
-        │
-        └─→ SwiftUI Dialog appears:
-            ┌─────────────────────────────┐
-            │ Enter value for 'name'      │
-            │ [John...................]    │ ← Prefilled default
-            └─────────────────────────────┘
-            ┌─────────────────────────────┐
-            │ Enter value for 'company'   │
-            │ [.........................]  │ ← Empty
-            └─────────────────────────────┘
-            [Cancel] [OK]
-        │
-        ↓ (User clicks OK)
-        │
-MetafieldService.substitute()
-        │
-        └─ Replace {{name:John}} with "Jane"
-           Replace {{company}} with "Acme Corp"
-           Result: "Hello Jane, welcome to Acme Corp!"
-        │
-        ↓
-Insert into active application
-(CGEvent paste)
-```
+`MetafieldService` extracts each trimmed key once. Preview and insertion replace the ranges in the original template from end to start. Dollar signs, backslashes and other field names inside a supplied value stay literal during this pass.
 
----
+## Threading and events
 
-## Threading Model
+| Owner | Responsibility |
+|---|---|
+| Main thread | Workspace changes, pause timers, SwiftUI state, panels and hotkeys |
+| TextReplacementService | Build immutable matcher snapshots on a serial queue. Protect snapshot publication, input revision, buffer and expansion phase with a lock. Perform paste work off the event tap. |
+| LocalStorageService | Serialize cached reads, writes, revision checks and delayed saves on one queue. Coalesce routine writes for 0.5 seconds. |
+| BackupHistory | Serialize file I/O, retention and recovery copies in an actor. AutomaticBackupService publishes status on the main actor. |
 
-### Queue Assignments
+`SnippetsUpdated` supplies a new snapshot for expansion. `SnippetUsageUpdated` reports command usage. Share imports and full restores post `RefreshData`. A full restore sets `fullRestore` in userInfo to clear obsolete selections. `RefreshAllData` reloads the library after clearing it, and `UpdateSearchShortcut` re-registers the shortcut.
 
-| Component | Queue | Type | Purpose |
-|---|---|---|---|
-| **TextReplacementService** | `snippetQueue` | Concurrent | Trie matching, keyword replacement |
-| **TextReplacementService** | `bufferLock` (NSLock) | Synchronous | Rolling buffer thread safety |
-| **CGEvent Tap** | System event tap thread | External | Receives raw keyboard events |
-| **ClipboardPasteCoordinator** | `NSCondition` + lease state | Synchronous | Serializes clipboard capture/write/restore and deferred Cmd+V replay |
-| **LocalStorageService** | `storageQueue` | Concurrent | UserDefaults read/write |
-| **OptimizedSnippetMatcher** | `matcherQueue` | Concurrent | Parallel suffix tree queries |
-| **Main Thread** | Main (NSOperationQueue) | Sequential | All UI updates, NotificationCenter posts |
+## Data models and persistence
 
-### Thread Safety Mechanisms
+[Snippet](../GenSnippets/Models/Snippet.swift) and [Category](../GenSnippets/Models/Category.swift) are encoded in UserDefaults under `localSnippets` and `localCategories`. Deleting a category clears the associated category IDs. [Usage](../GenSnippets/Models/SnippetUsage.swift) and favorites use separate keys.
 
-```swift
-// 1. NSLock for simple critical sections
-class TextReplacementService {
-  private let bufferLock = NSLock()
-
-  func addToBuffer(_ char: Character) {
-    bufferLock.lock()
-    defer { bufferLock.unlock() }
-    // Modify buffer
-  }
-}
-
-// 2. DispatchQueue for complex read/write patterns
-class LocalStorageService {
-  private let storageQueue = DispatchQueue(
-    label: "com.gesnippets.storage",
-    attributes: .concurrent
-  )
-
-  // Concurrent reads
-  func loadSnippets() -> [Snippet] {
-    storageQueue.sync {
-      // Read from UserDefaults
-    }
-  }
-
-  // Exclusive writes (barrier)
-  func saveSnippets(_ snippets: [Snippet]) {
-    storageQueue.async(flags: .barrier) {
-      // Write to UserDefaults
-    }
-  }
-}
-
-// 3. @Published + DispatchQueue.main for UI
-class LocalSnippetsViewModel: ObservableObject {
-  @Published var snippets: [Snippet] = []
-
-  func updateSnippet(_ id: UUID, command: String) {
-    DispatchQueue.main.async {
-      if let index = self.snippets.firstIndex(where: { $0.id == id }) {
-        self.snippets[index].command = command
-      }
-    }
-  }
-}
-```
-
-### Potential Race Conditions (Known Issues)
-
-| Issue | Location | Impact | Mitigation |
-|---|---|---|---|
-| Buffer access from CGEvent tap + main thread | TextReplacementService | Rare: corrupted buffer | NSLock (already implemented) |
-| PublishedSubject emission off main thread | Services → ViewModel | Rare: SwiftUI glitch | Always dispatch to main queue |
-| UserDefaults write during read | LocalStorageService | Rare: incomplete reads | Barrier writes + concurrent reads |
-| Physical Cmd+V while snippet owns clipboard | ClipboardPasteCoordinator | Could paste temporary snippet instead of user clipboard | Defer physical paste, guarded restore, replay tagged synthetic Cmd+V |
-
----
-
-## Event System (NotificationCenter)
-
-All cross-component communication via NotificationCenter to prevent circular dependencies:
-
-| Event | Posted By | Listeners | Payload |
-|---|---|---|---|
-| `snippetsDidChange` | LocalSnippetsViewModel | TextReplacementService, LocalStorageService | Updated snippet array |
-| `categoryDidChange` | CategoryViewModel | UI views | Category name/color change |
-| `accessibilityPermissionDidChange` | AccessibilityPermissionManager | AppDelegate, SettingsView | New permission status |
-| `appLaunchedForFirstTime` | GenSnippetsApp | OnboardingView (future) | App version |
-| `importDidStartProgress` | ShareService | ShareImportSheet | (String, Int, Int) - filename, current, total |
-| `settingsDidChange` | ModernSettingsView | TextReplacementService | Updated settings (hotkey, timing) |
-| `hotkeysDidChange` | GlobalHotkeyManager | KeyboardInputView | Hotkey binding change |
-| `metafieldPromptDismissed` | MetafieldService | TextReplacementService | User cancelled input dialog |
-
-**Usage Pattern:**
-
-```swift
-// Post event
-NotificationCenter.default.post(
-  name: NSNotification.Name("snippetsDidChange"),
-  object: self,
-  userInfo: ["snippets": updatedSnippets]
-)
-
-// Listen for event
-NotificationCenter.default.addObserver(
-  self,
-  selector: #selector(handleSnippetChange),
-  name: NSNotification.Name("snippetsDidChange"),
-  object: nil
-)
-
-// Handle event
-@objc func handleSnippetChange(notification: NSNotification) {
-  if let snippets = notification.userInfo?["snippets"] as? [Snippet] {
-    updateMatchers(snippets)
-  }
-}
-```
-
-**Memory Safety (weak self required):**
-
-```swift
-// ❌ Bad: Strong reference can cause retain cycles
-NotificationCenter.default.addObserver(
-  self,
-  selector: #selector(handleUpdate),
-  name: NSNotification.Name("update"),
-  object: nil
-)
-
-// ✅ Good: Use block-based observer with weak self
-NotificationCenter.default.addObserver(
-  forName: NSNotification.Name("update"),
-  object: nil,
-  queue: .main
-) { [weak self] _ in
-  self?.handleUpdate()
-}
-```
-
----
-
-## Data Models & Relationships
-
-### Snippet
-
-```swift
-struct Snippet: Codable, Identifiable {
-  var id: UUID                           // Unique identifier
-  var command: String                    // Trigger phrase (e.g., "!email")
-  var replacementText: String            // Expansion text (supports keywords, metafields)
-  var category: String                   // Category name (default: "Uncategory")
-  var isEnabled: Bool                    // Can be disabled without deleting
-  var isFavorite: Bool                   // Star for quick access
-  var richContentItems: [RichContent]    // Images, files, URLs
-  var createdDate: Date                  // Metadata
-  var lastModifiedDate: Date             // Metadata
-}
-
-// Relationships:
-// Snippet N:1 Category (by category name string)
-```
-
-### Category
-
-```swift
-struct Category: Codable, Identifiable {
-  var id: UUID                   // Unique identifier
-  var name: String               // Display name (unique)
-  var color: String?             // Optional hex color
-  var isCollapsed: Bool          // UI state (collapsed in sidebar)
-  var sortOrder: Int?            // Custom sort order
-}
-
-// Relationships:
-// Category 1:N Snippet (reverse: snippets with category.name == this.name)
-```
-
-### SnippetUsage
-
-```swift
-struct SnippetUsage: Codable {
-  var command: String                    // Keyed by command string (not UUID)
-  var count: Int                         // Total expansions
-  var lastUsed: Date                     // Most recent expansion
-  var createdDate: Date                  // First tracked usage
-}
-
-// Relationships:
-// SnippetUsage N:1 Snippet (by command string match)
-```
-
-### RichContent
-
-```swift
-enum RichContent: Codable {
-  case plainText(String)
-  case image(path: String)               // File path (migrated from Base64 in v2.8.0)
-  case file(path: String)                // File system path
-  case url(String)                       // HTTP/HTTPS/mailto URLs
-}
-
-// Insertion order: sequential paste events, not simultaneous
-```
-
-### Storage Schema (UserDefaults JSON)
-
-```json
-{
-  "localSnippets": [
-    {
-      "id": "550e8400-e29b-41d4-a716-446655440000",
-      "command": "!email",
-      "replacementText": "john@example.com",
-      "category": "Personal",
-      "isEnabled": true,
-      "isFavorite": false,
-      "richContentItems": []
-    }
-  ],
-  "categories": [
-    {
-      "id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-      "name": "Personal",
-      "color": "#FF6B6B",
-      "isCollapsed": false
-    }
-  ],
-  "categoryOrders": {
-    "Personal": 0,
-    "Work": 1,
-    "Code": 2,
-    "Uncategory": 999
-  },
-  "snippetUsages": {
-    "!email": {
-      "count": 42,
-      "lastUsed": "2026-02-08T10:30:00Z"
-    }
-  }
-}
-```
+- [LocalStorageService](../GenSnippets/Services/LocalStorageService.swift) blocks routine writes and orphan cleanup if the library cannot be decoded or validated. On a successful load, cleanup considers unreferenced managed files from earlier launches only.
+- [LibraryBackup](../GenSnippets/Services/LibraryBackup.swift) writes format 2.0 atomically. [PortableAttachments](../GenSnippets/Services/PortableAttachments.swift) embeds images, files and inline RTFD as Base64 and supports legacy local references under the attachment directory. Share imports use the same codec and merge snippets with new IDs.
+- A full restore previews validated data, checks the library revision and normally writes a recovery copy first. Skipping a failed recovery copy requires a separate confirmation. Import stages unique files and removes them on failure. The storage queue checks the revision again before replacing the library.
+- [BackupHistory](../GenSnippets/Services/AutomaticBackupService.swift) retains the seven newest managed daily and pre-restore versions combined. Daily backups default to on for a nonempty library. Clearing the library leaves backup files intact. Backups omit settings, favorites and usage.
 
 ---
 
@@ -486,16 +124,7 @@ enum RichContent: Codable {
 
 ### Data Protection
 
-1. **In Transit:** No network, so N/A
-2. **At Rest:** Plain JSON in UserDefaults
-   - Location: `~/Library/Preferences/Jay8448.Gen-Snippets.plist`
-   - Permissions: User read/write only
-   - Encryption: FileVault (optional, user's choice)
-   - Images: File-based storage (since v2.8.0) in user's file system
-
-3. **Memory:** No encryption of snippets in RAM
-   - Risk: Malware with accessibility could read snippets
-   - Mitigation: User controls accessibility permissions
+Snippets stay local. Sparkle checks for app updates. The app stores JSON in preferences and keeps attachment files and backup versions under `~/Library/Application Support/GenSnippets/`. Backups and share files are unencrypted and include attachment contents. Treat them as copies of the underlying documents.
 
 ### Accessibility Permission Safety
 
@@ -536,7 +165,7 @@ enum RichContent: Codable {
 
 ### Optimization Strategies
 
-1. **Trie Caching:** Built once per startup, cached in memory
+1. **Trie caching** rebuilds the snapshot when the snippet library changes
 2. **Snippet Sorting:** Sorted by length (longest first) for priority matching
 3. **Regex Compilation:** Cached once per keyword pattern
 4. **Date Formatter:** Singleton cached instances
@@ -662,7 +291,7 @@ App Launch
 
 ## Future Architectural Improvements (v3.0+)
 
-1. **Expand Unit Test Suite** - Clipboard lease state is covered; add core-service coverage (Trie, keyword replacement)
+1. **Integration coverage** — exercise live keyboard input, clipboard timing and Accessibility across supported macOS versions. Hosted tests disable startup services and use isolated storage.
 2. **iCloud Sync Completion** - Complete partial implementation
 3. **CloudKit Integration** - Optional cloud backup
 4. **Snippet Marketplace** - Sharing & discovering snippets
@@ -672,6 +301,6 @@ App Launch
 
 ---
 
-**Last Updated:** August 20, 2026
+**Last Updated:** December 20, 2026
 **Maintainer:** Jay Nguyen
-**Current Version:** 2.10.7
+**Current Version:** 2.11.0

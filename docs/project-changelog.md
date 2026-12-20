@@ -6,6 +6,25 @@ Format: `### <version> (build <n>) — <YYYY-MM-DD>` followed by short bullets. 
 
 ---
 
+## v2.11.0 (build 32) — 2026-12-20
+
+### Added
+- Pause automatic expansion for 5 minutes, 30 minutes or until resumed. Exclude individual apps in Settings and keep using Quick Search there.
+- Star snippets in Quick Search to keep them above recently used commands.
+- Press Esc within three seconds to restore the trigger after a typed plain-text expansion in supported text fields.
+- Daily local backups are on by default. GenSnippets keeps the latest seven daily and pre-restore copies combined. These JSON files contain unencrypted snippet and attachment data.
+
+### Fixed
+- Deleting a category moves its snippets to Uncategory and preserves their attachments. Adding a file with the same name leaves the original intact.
+- Backups and shared snippets include images, documents and inline rich text. Full restores check attachments, preview the replacement and ask for confirmation. GenSnippets warns if it cannot save a recovery copy.
+- Quick Search no longer expands commands while you type a query. Changing applications during insertion cancels pending paste operations.
+- The editor checks new commands for duplicates and the 2–50 character limit, and warns when a shorter trigger may fire first. Template fields preserve dollar signs and backslashes.
+
+### Compatibility
+- Requires macOS 12 or later. Some older backups contain paths to files on the original Mac. Export them again on that Mac while the files are available.
+
+---
+
 ## v2.10.11 (build 31) — 2026-12-15
 
 ### Fixed
