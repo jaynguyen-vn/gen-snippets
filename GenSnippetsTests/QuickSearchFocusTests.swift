@@ -32,6 +32,17 @@ final class QuickSearchFocusTests: XCTestCase {
         XCTAssertTrue(waitForFocus(in: panel), "first responder: \(String(describing: panel.firstResponder))")
     }
 
+    func testOpeningTheSearchPanelCentersItOnScreen() throws {
+        SnippetSearchWindowController.showSearchWindow()
+        let panel = try XCTUnwrap(searchPanel)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let screen = try XCTUnwrap(panel.screen?.visibleFrame)
+        let frame = panel.frame
+        XCTAssertEqual(frame.size.width, 880, accuracy: 1, "frame: \(frame)")
+        XCTAssertEqual(frame.midX, screen.midX, accuracy: 2, "frame: \(frame), screen: \(screen)")
+        XCTAssertTrue(screen.contains(frame), "frame: \(frame), screen: \(screen)")
+    }
+
     func testReshowingTheSearchPanelKeepsTheSearchFieldFocused() throws {
         SnippetSearchWindowController.showSearchWindow()
         let panel = try XCTUnwrap(searchPanel)

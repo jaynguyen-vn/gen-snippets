@@ -56,6 +56,10 @@ final class SnippetSearchWindowController: NSWindowController, NSWindowDelegate 
         panel.title = "Snippet Search"
         panel.minSize = NSSize(width: 800, height: 500)
         panel.delegate = self
+        // Assigning the hosting controller shrinks the panel to the SwiftUI view's size before
+        // its first layout. Centering that tiny frame and letting layout grow it afterwards
+        // pins the bottom-left corner at the screen's center, so size it first.
+        panel.setContentSize(NSSize(width: 880, height: 600))
         panel.center()
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
