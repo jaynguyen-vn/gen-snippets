@@ -6,8 +6,47 @@ struct QuickSearchTextField: NSViewRepresentable {
     let onSubmit: () -> Void
     let onCancel: () -> Void
 
+    /// SwiftUI hands first responder to its own key-view proxy whenever the panel becomes
+    /// key, so focusing the field once at creation is lost. The field takes focus back on
+    /// every become-key, one turn later so SwiftUI's own handling has already run.
+    final class FocusingTextField: NSTextField {
+        private var keyObserver: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+            keyObserver = nil
+            guard let window else { return }
+            keyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in self?.focusSoon() }
+            if window.isKeyWindow { focusSoon() }
+        }
+
+        func focusSoon() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window, window.isKeyWindow,
+                      self.currentEditor() == nil else { return }
+                window.makeFirstResponder(self)
+            }
+        }
+
+        /// The panel is already key when the shortcut is pressed again, so no become-key
+        /// notification arrives; the controller asks the field directly.
+        static func focus(in view: NSView) {
+            if let field = view as? FocusingTextField { return field.focusSoon() }
+            view.subviews.forEach { focus(in: $0) }
+        }
+
+        deinit {
+            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        }
+    }
+
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
+        let field = FocusingTextField()
         field.placeholderString = "Search snippets..."
         field.stringValue = text
         field.isBordered = false

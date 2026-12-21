@@ -67,6 +67,7 @@ final class SnippetSearchWindowController: NSWindowController, NSWindowDelegate 
         if let panel = shared?.window, panel.isVisible {
             panel.orderFrontRegardless()
             panel.makeKey()
+            if let content = panel.contentView { QuickSearchTextField.FocusingTextField.focus(in: content) }
             return
         }
 
