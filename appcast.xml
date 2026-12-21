@@ -3,6 +3,15 @@
     <channel>
         <title>GenSnippets</title>
         <item>
+            <title>2.11.3</title>
+            <pubDate>Mon, 21 Dec 2026 10:33:18 +0700</pubDate>
+            <sparkle:version>35</sparkle:version>
+            <sparkle:shortVersionString>2.11.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<ul><li>Snippets no longer occasionally vanish without expanding when a Vietnamese input method such as GoNhanh is running.</li></ul>]]></description>
+            <enclosure url="https://github.com/jaynguyen-vn/gen-snippets/releases/download/v2.11.3/GenSnippets.2.11.3.dmg" length="2953082" type="application/octet-stream" sparkle:edSignature="WhYk3uf0HFt6oSN5Kqy4R4xcrI4uu4OYcFsO7PQsLxNixYYta0n7pUgmxTe5MkUXTfr5AMb4Nel8BnWrXhEgCA=="/>
+        </item>
+        <item>
             <title>2.11.2</title>
             <pubDate>Mon, 21 Dec 2026 09:38:55 +0700</pubDate>
             <sparkle:version>34</sparkle:version>
