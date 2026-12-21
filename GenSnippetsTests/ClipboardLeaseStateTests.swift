@@ -13,6 +13,21 @@ final class ClipboardLeaseStateTests: XCTestCase {
     XCTAssertTrue(ClipboardPasteCoordinator.isSynthetic(event))
   }
 
+  func testOnlyKeysPostedByAnotherProcessAreTreatedAsForeign() throws {
+    let event = try XCTUnwrap(
+      CGEvent(keyboardEventSource: nil, virtualKey: 0x33, keyDown: true)
+    )
+
+    event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+    XCTAssertFalse(ClipboardPasteCoordinator.isPostedByAnotherProcess(event), "hardware keystroke")
+    event.setIntegerValueField(
+      .eventSourceUnixProcessID, value: Int64(ProcessInfo.processInfo.processIdentifier)
+    )
+    XCTAssertFalse(ClipboardPasteCoordinator.isPostedByAnotherProcess(event), "our own event")
+    event.setIntegerValueField(.eventSourceUnixProcessID, value: 1474)
+    XCTAssertTrue(ClipboardPasteCoordinator.isPostedByAnotherProcess(event), "input method re-post")
+  }
+
   func testPhysicalPasteWhenIdlePassesThrough() {
     var state = ClipboardLeaseState()
 

@@ -256,6 +256,13 @@ final class ClipboardPasteCoordinator {
     event.getIntegerValueField(.eventSourceUserData) == syntheticEventMarker
   }
 
+  /// Hardware keystrokes carry no source process. Input methods such as GoNhanh tap the HID stream,
+  /// see our own synthetic backspaces and may swallow one and post their own in its place, unmarked.
+  static func isPostedByAnotherProcess(_ event: CGEvent) -> Bool {
+    let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
+    return pid != 0 && pid != Int64(ProcessInfo.processInfo.processIdentifier)
+  }
+
   private func replayDeferredPastes(_ targets: [ExpansionTarget]) {
     for (index, target) in targets.enumerated() {
       DispatchQueue.main.asyncAfter(deadline: .now() + (Double(index) * 0.03)) {

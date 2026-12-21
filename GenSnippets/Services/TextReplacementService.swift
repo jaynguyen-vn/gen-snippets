@@ -372,6 +372,12 @@ final class TextReplacementService {
         if phase != .idle {
             // Stop backspacing immediately if a new character arrives. After deletion, a printable
             // key must not silently discard the paste that replaces the now-missing command.
+            // Another process's events are not the user typing: an input method re-posting one of
+            // our backspaces would otherwise cancel the paste after the command is already gone.
+            if ClipboardPasteCoordinator.isPostedByAnotherProcess(event) {
+                bufferLock.unlock()
+                return false
+            }
             if InputBuffer.isBackspace(keyCode: keyCode, characters: characters)
                 || (phase == .deleting && !inputBuffer.isDuplicate(
                     keyCode: keyCode, characters: characters, isAutorepeat: isAutorepeat, at: now
